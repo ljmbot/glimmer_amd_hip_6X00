@@ -12,6 +12,7 @@
 #include "glimmer_hip_compat.hpp"
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
 #include <rocblas/rocblas.h>
+#include "glimmer_rocblas_tuning.hpp"
 #endif
 #include "glimmer_hip_flash_attn.cuh"
 #include "glimmer_hip_kernels.cuh"
@@ -376,6 +377,7 @@ struct DeviceWorkspace {
     rocblas_handle rb_handle = nullptr;
     __half* rb_c_f16 = nullptr;
     size_t rb_c_f16_elems = 0;
+    rocblas_tuning::Table rb_tuning;  // GLIMMER_ROCBLAS_TUNING solution table (empty unless loaded)
 #endif
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
 
@@ -1438,14 +1440,38 @@ struct GlimmerEngine::Impl {
             w.ev_emb_h2d.create(d, cudaEventDisableTiming);
             w.ev_tok_h2d.create(d, cudaEventDisableTiming);
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
-            if (!w.has_wmma) {
-                if (rocblas_create_handle(&w.rb_handle) == rocblas_status_success && w.rb_handle) {
+            // Runtime kill-switch: GLIMMER_ROCBLAS_RDNA2=0 disables the HSH path without a rebuild
+            // (falls back to the DP4A multi-token / hip_wmma::gemm_f16 prefill). Default ON.
+            const bool rb_disabled = (std::getenv("GLIMMER_ROCBLAS_RDNA2") != nullptr &&
+                                      std::atoi(std::getenv("GLIMMER_ROCBLAS_RDNA2")) == 0);
+            if (!w.has_wmma && !rb_disabled) {
+                const rocblas_status rb_st = rocblas_create_handle(&w.rb_handle);
+                if (rb_st == rocblas_status_success && w.rb_handle) {
                     rocblas_set_stream(w.rb_handle, w.stream);
                     w.rb_c_f16_elems = 8u * 1024u * 1024u; // 16 MiB FP16 scratch for fast HSH GEMM
                     w.rb_c_f16 = w.alloc<__half>(w.rb_c_f16_elems);
+                    std::fprintf(stderr, "[glimmer] rocBLAS HSH FP16 prefill enabled on dev %d (rb_c_f16=%zu elems)\n",
+                                 d, w.rb_c_f16_elems);
+                    if (const char* tuning_path = std::getenv("GLIMMER_ROCBLAS_TUNING"); tuning_path && *tuning_path) {
+                        char rb_ver[128] = {0};
+                        std::string arch_name(prop.gcnArchName);
+                        if (const auto colon = arch_name.find(':'); colon != std::string::npos) arch_name.resize(colon);
+                        std::string tune_err;
+                        if (rocblas_get_version_string(rb_ver, sizeof rb_ver) == rocblas_status_success &&
+                            w.rb_tuning.load(tuning_path, arch_name, rb_ver, tune_err)) {
+                            std::fprintf(stderr, "[glimmer] rocBLAS tuning loaded (%s, %zu rows, %s %s)\n",
+                                         tuning_path, w.rb_tuning.rows().size(), arch_name.c_str(), rb_ver);
+                        } else {
+                            std::fprintf(stderr, "[glimmer] rocBLAS tuning refused (%s): %s\n", tuning_path, tune_err.c_str());
+                        }
+                    }
                 } else {
+                    std::fprintf(stderr, "[glimmer] rocBLAS handle creation failed on dev %d (status=%d); DP4A prefill fallback\n",
+                                 d, int(rb_st));
                     w.rb_handle = nullptr;
                 }
+            } else if (rb_disabled) {
+                std::fprintf(stderr, "[glimmer] rocBLAS HSH prefill disabled by GLIMMER_ROCBLAS_RDNA2=0; DP4A prefill fallback\n");
             }
 #endif
             // Cleanroom AMD HIP backend uses native Wave32 WMMA + tiled dense GEMMs (0 rocBLAS/hipBLAS/hipBLASLt!).
@@ -2229,6 +2255,12 @@ struct GlimmerEngine::Impl {
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
             if (use_rb_hsh) {
                 const float beta = 0.0f;
+                rocblas_gemm_algo rb_algo = rocblas_gemm_algo_standard;
+                int32_t rb_solution = 0;
+                if (const auto* tuned_row = w.rb_tuning.closest(tile_n, K, T); tuned_row && tuned_row->tuned) {
+                    rb_algo = rocblas_gemm_algo_solution_index;
+                    rb_solution = tuned_row->solution;
+                }
                 const rocblas_status st = rocblas_gemm_ex(
                     w.rb_handle,
                     rocblas_operation_transpose,
@@ -2241,7 +2273,7 @@ struct GlimmerEngine::Impl {
                     w.rb_c_f16, rocblas_datatype_f16_r, tile_n,
                     w.rb_c_f16, rocblas_datatype_f16_r, tile_n,
                     rocblas_datatype_f32_r,
-                    rocblas_gemm_algo_standard, 0, 0);
+                    rb_algo, rb_solution, 0);
                 if (st != rocblas_status_success) {
                     throw CudaError("rocblas_gemm_ex HSH FP16 tiled prefill failed status=" + std::to_string(int(st)));
                 }
@@ -4968,13 +5000,12 @@ std::vector<int32_t> GlimmerEngine::generate(
                 0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
             if (earliest_target < impl_->target_swa_oldest) cached = 0;
         }
-        if (cached > 0 && use_dflash) {
-            const int64_t earliest_df = (impl_->draft_sw_win > 0)
-                ? std::max<int64_t>(0, static_cast<int64_t>(n_prompt) + impl_->model.df_cfg.block_size - impl_->draft_sw_win)
-                : 0;
-            const int64_t df_floor = std::max(impl_->draft_kv_oldest, impl_->draft_kv_valid_from);
-            if (earliest_df < df_floor) cached = 0;
-        }
+        // No draft-KV check here: the prefill loop below re-ingests draft taps for every chunk
+        // past tap_start_pos (n_prompt - draft_sw_win), at the chunk's absolute position, so the
+        // draft ring's tail is rebuilt on a cache hit regardless of what the previous request's
+        // generation evicted.  Zeroing `cached` on the old draft check destroyed the whole prefix
+        // cache after any generation longer than the ring's slack (ring_cap - draft_sw_win -
+        // block_size = 2080 - 2048 - 16 = 16 tokens): every follow-up re-read the whole prompt.
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();

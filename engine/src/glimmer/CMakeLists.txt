@@ -409,6 +409,12 @@ if(STRATA_ENABLE_HIP)
     hip/glimmer_hip_quant.cu
   )
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
+  if(STRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2 AND _glimmer_rocblas_lib)
+    # rocBLAS solution tuner for the RDNA2 tiled prefill GEMM (GLIMMER_ROCBLAS_TUNING);
+    # not built by default: cmake --build <dir> --target tune_glimmer_rocblas
+    add_executable(tune_glimmer_rocblas EXCLUDE_FROM_ALL tools/tune_glimmer_rocblas.cpp)
+    target_link_libraries(tune_glimmer_rocblas PRIVATE hip::host "${_glimmer_rocblas_lib}")
+  endif()
 else()
   set(_glimmer_libs
     CUDA::cudart
