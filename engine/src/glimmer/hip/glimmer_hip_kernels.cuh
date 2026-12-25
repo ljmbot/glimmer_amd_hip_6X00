@@ -2041,6 +2041,165 @@ __global__ void __launch_bounds__(256) k_gqa_flash_prefill_q8(
     }
 }
 
+// ---- Exact FP32 matrix-multiply prefill attention (RDNA2 rocBLAS path) ----
+// One KV head at a time: the R = T * group query vectors that share the head become GEMM columns.
+//   scores  S[n_keys x R]   = Kt^T[n_keys x head_dim] * Qp[head_dim x R]        (rocblas_sgemm)
+//   online softmax per column over key tiles (running max m, running sum l)
+//   outputs O[head_dim x R] += Vt[head_dim x n_keys] * P[n_keys x R]            (rocblas_sgemm, beta = 1)
+// Same arithmetic as k_gqa_flash_prefill_* (FP32 dot, expf online softmax); only the summation order differs.
+
+// Pack one KV head's queries as GEMM columns (pre-multiplied by the attention scale) and reset the
+// online-softmax state. Grid: (R * head_dim + 255) / 256, Block: 256.
+__global__ void k_gemm_attn_pack_q(
+    const float* __restrict__ q, float* __restrict__ qp, float* __restrict__ o,
+    float* __restrict__ m, float* __restrict__ l,
+    int R, int n_head, int group, int kvh, int head_dim, float scale) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(R) * static_cast<size_t>(head_dim)) return;
+    const int c = static_cast<int>(i / static_cast<size_t>(head_dim));
+    const int d = static_cast<int>(i - static_cast<size_t>(c) * static_cast<size_t>(head_dim));
+    const int row = c / group;
+    const int j = c - row * group;
+    qp[i] = q[(static_cast<size_t>(row) * n_head + (kvh * group + j)) * head_dim + d] * scale;
+    o[i] = 0.0f;
+    if (d == 0) {
+        m[c] = -INFINITY;
+        l[c] = 0.0f;
+    }
+}
+
+// Dequantise keys/values [key0, key0 + n_keys) of one KV head from the Q8_0 cache into FP32 panels
+// kt/vt[n_keys][head_dim]. Grid: (n_keys * head_dim / 4 + 255) / 256, Block: 256.
+__global__ void k_gemm_attn_deq_q8(
+    const int8_t* __restrict__ cache_k, const int8_t* __restrict__ cache_v,
+    float* __restrict__ kt, float* __restrict__ vt,
+    int key0, int n_keys, int kvh, int n_kv, int head_dim, int kv_cap) {
+    const int quads = head_dim >> 2;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(n_keys) * static_cast<size_t>(quads)) return;
+    const int t = static_cast<int>(i / static_cast<size_t>(quads));
+    const int lc = static_cast<int>(i - static_cast<size_t>(t) * static_cast<size_t>(quads));
+    const int nv = n_kv * head_dim;
+    const int stride = kv8_stride(n_kv, head_dim);
+    const int slot = sw_slot_fast(key0 + t, kv_cap, sw_pow2_mask(kv_cap));
+    const int8_t* kcell = cache_k + static_cast<size_t>(slot) * stride;
+    const int8_t* vcell = cache_v + static_cast<size_t>(slot) * stride;
+    const int elem0 = kvh * head_dim + lc * 4;
+    const int grp = elem0 >> 5;
+    const float ks = __half2float(reinterpret_cast<const __half*>(kcell + nv)[grp]);
+    const float vs = __half2float(reinterpret_cast<const __half*>(vcell + nv)[grp]);
+    const char4 k4 = *reinterpret_cast<const char4*>(kcell + elem0);
+    const char4 v4 = *reinterpret_cast<const char4*>(vcell + elem0);
+    const float4 kf = {static_cast<float>(k4.x) * ks, static_cast<float>(k4.y) * ks,
+                       static_cast<float>(k4.z) * ks, static_cast<float>(k4.w) * ks};
+    const float4 vf = {static_cast<float>(v4.x) * vs, static_cast<float>(v4.y) * vs,
+                       static_cast<float>(v4.z) * vs, static_cast<float>(v4.w) * vs};
+    const size_t off = static_cast<size_t>(t) * head_dim + lc * 4;
+    *reinterpret_cast<float4*>(kt + off) = kf;
+    *reinterpret_cast<float4*>(vt + off) = vf;
+}
+
+// FP16 cache variant of k_gemm_attn_deq_q8 (sliding-window ring or linear).
+__global__ void k_gemm_attn_deq_f16(
+    const __half* __restrict__ cache_k, const __half* __restrict__ cache_v,
+    float* __restrict__ kt, float* __restrict__ vt,
+    int key0, int n_keys, int kvh, int n_kv, int head_dim, int kv_cap) {
+    const int quads = head_dim >> 2;
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(n_keys) * static_cast<size_t>(quads)) return;
+    const int t = static_cast<int>(i / static_cast<size_t>(quads));
+    const int lc = static_cast<int>(i - static_cast<size_t>(t) * static_cast<size_t>(quads));
+    const int slot = sw_slot_fast(key0 + t, kv_cap, sw_pow2_mask(kv_cap));
+    const size_t kv_off = (static_cast<size_t>(slot) * n_kv + kvh) * head_dim + lc * 4;
+    const __half* kp = cache_k + kv_off;
+    const __half* vp = cache_v + kv_off;
+    const float4 kf = {__half2float(kp[0]), __half2float(kp[1]), __half2float(kp[2]), __half2float(kp[3])};
+    const float4 vf = {__half2float(vp[0]), __half2float(vp[1]), __half2float(vp[2]), __half2float(vp[3])};
+    const size_t off = static_cast<size_t>(t) * head_dim + lc * 4;
+    *reinterpret_cast<float4*>(kt + off) = kf;
+    *reinterpret_cast<float4*>(vt + off) = vf;
+}
+
+// Online-softmax step for one key tile. One block per query column; s holds the n_cols x n_keys score
+// sub-matrix for columns [col0, col0 + n_cols) and is overwritten with exp(s - m_new) (0 where masked).
+// Causal mask: key <= query position; sliding window: key > query position - sw_win.
+// Grid: n_cols, Block: 256.
+__global__ void __launch_bounds__(256) k_gemm_attn_softmax(
+    float* __restrict__ s, float* __restrict__ o, float* __restrict__ m, float* __restrict__ l,
+    int pos0, int col0, int key0, int n_keys, int group, int sw_win, int head_dim) {
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int c = col0 + static_cast<int>(blockIdx.x);
+    const int q_pos = pos0 + c / group;
+    const int k_end = q_pos + 1;
+    const int k_beg = (sw_win > 0 && k_end > sw_win) ? (k_end - sw_win) : 0;
+    const int t_lo = max(0, k_beg - key0);
+    const int t_hi = min(n_keys, k_end - key0);
+    float* sc = s + static_cast<size_t>(blockIdx.x) * static_cast<size_t>(n_keys);
+
+    __shared__ float s_red[8];
+    __shared__ float s_bc[2];
+
+    float mx = -INFINITY;
+    for (int t = tid; t < n_keys; t += 256) {
+        if (t >= t_lo && t < t_hi) mx = fmaxf(mx, sc[t]);
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, d));
+    if (lane == 0) s_red[warp] = mx;
+    __syncthreads();
+    if (tid == 0) {
+        float tile_m = s_red[0];
+#pragma unroll
+        for (int w = 1; w < 8; ++w) tile_m = fmaxf(tile_m, s_red[w]);
+        const float m_old = m[c];
+        const float m_new = fmaxf(m_old, tile_m);
+        s_bc[0] = m_new;
+        s_bc[1] = (m_old > -INFINITY) ? expf(m_old - m_new) : 0.0f;
+    }
+    __syncthreads();
+    const float m_new = s_bc[0];
+    const float corr = s_bc[1];
+
+    float sum = 0.0f;
+    for (int t = tid; t < n_keys; t += 256) {
+        const float p = (t >= t_lo && t < t_hi) ? expf(sc[t] - m_new) : 0.0f;
+        sc[t] = p;
+        sum += p;
+    }
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+    if (lane == 0) s_red[warp] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        float tile_l = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) tile_l += s_red[w];
+        l[c] = l[c] * corr + tile_l;
+        m[c] = m_new;
+    }
+    if (corr != 1.0f) {
+        for (int d = tid; d < head_dim; d += 256) o[static_cast<size_t>(c) * head_dim + d] *= corr;
+    }
+}
+
+// Normalise the accumulated outputs and scatter them back to attn_out[T][n_head][head_dim].
+// Grid: (R * head_dim + 255) / 256, Block: 256.
+__global__ void k_gemm_attn_finish(
+    const float* __restrict__ o, const float* __restrict__ l, float* __restrict__ out,
+    int R, int n_head, int group, int kvh, int head_dim) {
+    const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<size_t>(R) * static_cast<size_t>(head_dim)) return;
+    const int c = static_cast<int>(i / static_cast<size_t>(head_dim));
+    const int d = static_cast<int>(i - static_cast<size_t>(c) * static_cast<size_t>(head_dim));
+    const int row = c / group;
+    const int j = c - row * group;
+    const float lc = l[c];
+    const float inv_l = (lc > 0.0f) ? (1.0f / lc) : 0.0f;
+    out[(static_cast<size_t>(row) * n_head + (kvh * group + j)) * head_dim + d] = o[i] * inv_l;
+}
+
 // FP32 online-softmax tiled GQA prefill for Q5_0/Q4_0 KV cache (pre-Ampere fallback; no TC).
 template <bool IS_Q5>
 __global__ void __launch_bounds__(256) k_gqa_flash_prefill_kvq(

@@ -469,6 +469,9 @@ struct DeviceWorkspace {
     float* v = nullptr;         // [max_t, 1024]
     float* attn_gate = nullptr; // [max_t, 4096]
     float* attn_out = nullptr;  // [max_t, 4096]
+    float* attn_tail = nullptr;       // unused Arena A tail past attn_out (GEMM prefill attention state)
+    size_t attn_tail_floats = 0;
+    size_t arena_b_floats = 0;        // Arena B capacity (GEMM prefill attention score tile)
     float* branch = nullptr;    // [max_t, H]
     float* ffn_g = nullptr;     // [max_t, I]
     float* ffn_u = nullptr;     // [max_t, I]
@@ -804,6 +807,25 @@ struct GlimmerEngine::Impl {
                              std::atoi(std::getenv("GLIMMER_TAP_PINNED")) != 0);
     const bool enable_kv_flash_fp32 = (std::getenv("GLIMMER_KV_FLASH_FP32") != nullptr &&
                                        std::atoi(std::getenv("GLIMMER_KV_FLASH_FP32")) != 0);
+    // RDNA2 rocBLAS matrix-multiply prefill attention (exact FP32). 0 = off, 1 = global layers only,
+    // 2 = global + sliding-window layers (default). Only used for solo chunks of >= kGemmAttnMinT rows.
+    const int gemm_attn_mode = (std::getenv("GLIMMER_GEMM_ATTN") != nullptr)
+                                   ? std::clamp(std::atoi(std::getenv("GLIMMER_GEMM_ATTN")), 0, 2) : 2;
+    // GLIMMER_GEMM_ATTN_DEBUG: 1 = time the path, 2 = also recompute every layer-chunk with the tiled
+    // kernel on the same inputs and report the difference (the tiled result is the one kept).
+    const int gemm_attn_debug_level = (std::getenv("GLIMMER_GEMM_ATTN_DEBUG") != nullptr)
+                                          ? std::atoi(std::getenv("GLIMMER_GEMM_ATTN_DEBUG")) : 0;
+    const bool gemm_attn_debug = (gemm_attn_debug_level != 0);
+    const bool gemm_attn_verify = (gemm_attn_debug_level >= 2);
+    std::vector<float> gemm_verify_a, gemm_verify_b;
+    double gemm_verify_max_diff[2] = {0.0, 0.0};   // [0] global, [1] sliding-window
+    double gemm_verify_max_ref[2] = {0.0, 0.0};
+    double gemm_verify_sq_diff[2] = {0.0, 0.0};
+    double gemm_verify_sq_ref[2] = {0.0, 0.0};
+    static constexpr int kGemmAttnMinT = 96;
+    int solo_pos0 = 0;                // host mirror of d_pos for the solo forward in flight
+    double gemm_attn_ms[2] = {0.0, 0.0};   // debug: [0] global, [1] sliding-window attention wall time
+    long long gemm_attn_calls[2] = {0, 0};
     const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
                                    std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
@@ -1048,6 +1070,18 @@ struct GlimmerEngine::Impl {
     int swa_ckpt_every = 16384;
     int swa_ckpt_max = 24;
     bool swa_ckpt_debug = false;
+    // Denser spacing at the start of the context: an edited or compressed history usually diverges
+    // just past the system prompt and tool schemas, far before the first regular checkpoint.
+    static constexpr int kSwaCkptDenseEvery = 4096;
+    static constexpr int kSwaCkptDenseUntil = 32768;
+
+    // True when the chunk that ended at `pos` crossed a checkpoint boundary.
+    bool swa_ckpt_due(int pos, int chunk) const {
+        if (swa_ckpt_every <= 0) return false;
+        const int step = (pos <= kSwaCkptDenseUntil) ? std::min(swa_ckpt_every, kSwaCkptDenseEvery)
+                                                     : swa_ckpt_every;
+        return (pos / step) != ((pos - chunk) / step);
+    }
 
     bool swa_ckpt_usable() const {
         return swa_ckpt_on && model.num_gpus == 1 && !paged_batch_active &&
@@ -1775,6 +1809,9 @@ struct GlimmerEngine::Impl {
             w.ffn_act   = arena_a;
             w.branch    = arena_b;
             w.ffn_u     = arena_b;
+            w.attn_tail = w.attn_out + static_cast<size_t>(kMaxChunk) * q_dim;
+            w.attn_tail_floats = arena_a_floats - static_cast<size_t>(kMaxChunk) * (3u * q_dim + 2048u);
+            w.arena_b_floats = arena_b_floats;
 
             if (model.num_gpus == 2 && d != model.draft_device && model.df_cfg.enabled) {
                 w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -2123,9 +2160,10 @@ struct GlimmerEngine::Impl {
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
         if (swa_ckpt_usable()) {
-            std::fprintf(stderr, "[glimmer] sliding-window checkpoints: every %d tokens and at each prompt end, "
-                                 "up to %d in RAM (%.0f MiB each)\n", swa_ckpt_every, swa_ckpt_max,
-                         static_cast<double>(swa_ckpt_bytes(target_sw_win)) / (1024.0 * 1024.0));
+            std::fprintf(stderr, "[glimmer] sliding-window checkpoints: every %d tokens (every %d up to %d) and "
+                                 "at each prompt end, up to %d in RAM (%.0f MiB each)\n",
+                         swa_ckpt_every, std::min(swa_ckpt_every, kSwaCkptDenseEvery), kSwaCkptDenseUntil,
+                         swa_ckpt_max, static_cast<double>(swa_ckpt_bytes(target_sw_win)) / (1024.0 * 1024.0));
         }
     }
 
@@ -3045,6 +3083,102 @@ struct GlimmerEngine::Impl {
         }
     }
 
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+    // Exact FP32 prefill attention as two rocBLAS SGEMMs per key tile (scores, then value mix) with an
+    // online-softmax kernel in between. One KV head at a time: its T * group query vectors are the GEMM
+    // columns. Handles the linear Q8_0 global cache and the FP16 sliding-window ring. Returns false (caller
+    // falls back to the tiled kernels) when the path does not apply or the scratch arenas are too small.
+    bool run_gemm_prefill_attention(DeviceWorkspace& w, int l, int T, int sw_win, int kv_cap,
+                                    KvMode lkv, float attn_scale) {
+        if (gemm_attn_mode == 0 || w.rb_handle == nullptr || w.dev != 0 || model.num_gpus != 1) return false;
+        if (paged_batch_active) return false;
+        if (lkv != KvMode::Q8_0 && lkv != KvMode::Fp16) return false;
+        const bool is_swa = (sw_win > 0);
+        if (is_swa && gemm_attn_mode < 2) return false;
+        const auto& cfg = model.cfg;
+        const int D = cfg.head_dim;
+        const int group = cfg.n_head / cfg.n_kv;
+        const int R = T * group;
+        const size_t state_floats = 2u * static_cast<size_t>(D) * static_cast<size_t>(R) + 2u * static_cast<size_t>(R);
+        if (w.attn_tail == nullptr || state_floats > w.attn_tail_floats) return false;
+
+        // Key tile: sliding-window layers favour small tiles (less masked work at the band edges); global
+        // layers use the largest tile whose score matrix [tile x R] fits Arena B, capped where SGEMM peaks.
+        int tile = is_swa ? 256 : ((R > 16384) ? 1024 : ((R > 8192) ? 2048 : 4096));
+        const size_t fit_s = w.arena_b_floats / static_cast<size_t>(R);
+        const size_t fit_kv = w.tile_deq_pool_bytes / (2u * static_cast<size_t>(D) * sizeof(float));
+        const size_t fit = std::min(fit_s, fit_kv);
+        while (tile > 64 && static_cast<size_t>(tile) > fit) tile >>= 1;
+        if (static_cast<size_t>(tile) > fit) return false;
+
+        float* qp = w.attn_tail;
+        float* o = qp + static_cast<size_t>(D) * static_cast<size_t>(R);
+        float* m = o + static_cast<size_t>(D) * static_cast<size_t>(R);
+        float* lsum = m + R;
+        float* s = w.branch;
+        float* kt = reinterpret_cast<float*>(w.tile_deq_buf);
+        float* vt = kt + static_cast<size_t>(tile) * static_cast<size_t>(D);
+
+        const int pos0 = solo_pos0;
+        const int k_end_all = pos0 + T;
+        const int k_beg_all = (is_swa && pos0 + 1 > sw_win) ? (pos0 + 1 - sw_win) : 0;
+        const float one = 1.0f, zero = 0.0f;
+        const unsigned n_pack = static_cast<unsigned>((static_cast<size_t>(R) * static_cast<size_t>(D) + 255u) / 256u);
+
+        std::chrono::steady_clock::time_point dbg_t0;
+        if (gemm_attn_debug) {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            dbg_t0 = std::chrono::steady_clock::now();
+        }
+        for (int kvh = 0; kvh < cfg.n_kv; ++kvh) {
+            kernels::k_gemm_attn_pack_q<<<n_pack, 256, 0, w.stream>>>(
+                w.q, qp, o, m, lsum, R, cfg.n_head, group, kvh, D, attn_scale);
+            for (int key0 = k_beg_all; key0 < k_end_all; key0 += tile) {
+                const int n_keys = std::min(tile, k_end_all - key0);
+                // Rows that can see at least one key of this tile (causal lower bound, window upper bound).
+                const int row_lo = std::max(0, key0 - pos0);
+                const int row_hi = is_swa ? std::min(T, key0 + n_keys + sw_win - 1 - pos0) : T;
+                if (row_lo >= row_hi) continue;
+                const int col0 = row_lo * group;
+                const int n_cols = (row_hi - row_lo) * group;
+                const unsigned n_deq = static_cast<unsigned>(
+                    (static_cast<size_t>(n_keys) * static_cast<size_t>(D / 4) + 255u) / 256u);
+                if (lkv == KvMode::Q8_0) {
+                    kernels::k_gemm_attn_deq_q8<<<n_deq, 256, 0, w.stream>>>(
+                        w.cache_k8[l], w.cache_v8[l], kt, vt, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
+                } else {
+                    kernels::k_gemm_attn_deq_f16<<<n_deq, 256, 0, w.stream>>>(
+                        w.cache_k[l], w.cache_v[l], kt, vt, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
+                }
+                rocblas_status st = rocblas_sgemm(
+                    w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
+                    n_keys, n_cols, D, &one, kt, D, qp + static_cast<size_t>(col0) * D, D, &zero, s, n_keys);
+                if (st != rocblas_status_success) {
+                    throw CudaError("rocblas_sgemm attention scores failed status=" + std::to_string(int(st)));
+                }
+                kernels::k_gemm_attn_softmax<<<static_cast<unsigned>(n_cols), 256, 0, w.stream>>>(
+                    s, o, m, lsum, pos0, col0, key0, n_keys, group, sw_win, D);
+                st = rocblas_sgemm(
+                    w.rb_handle, rocblas_operation_none, rocblas_operation_none,
+                    D, n_cols, n_keys, &one, vt, D, s, n_keys, &one, o + static_cast<size_t>(col0) * D, D);
+                if (st != rocblas_status_success) {
+                    throw CudaError("rocblas_sgemm attention values failed status=" + std::to_string(int(st)));
+                }
+            }
+            kernels::k_gemm_attn_finish<<<n_pack, 256, 0, w.stream>>>(
+                o, lsum, w.attn_out, R, cfg.n_head, group, kvh, D);
+        }
+        if (gemm_attn_debug) {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - dbg_t0).count();
+            gemm_attn_ms[is_swa ? 1 : 0] += ms;
+            gemm_attn_calls[is_swa ? 1 : 0] += 1;
+        }
+        return true;
+    }
+#endif
+
     void run_solo_attention(DeviceWorkspace& w, int l, const GlimmerLayerWeights& lw,
                             int T, bool use_rope, int sw_win, int kv_cap,
                             KvMode lkv, kernels::KvCacheFmt lfmt, bool kv_stacked, float attn_scale) {
@@ -3109,6 +3243,42 @@ struct GlimmerEngine::Impl {
                                ? ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t1, 8) : kv_splits_t1)
                                : ((sw_win > 0 && sw_win <= 2048) ? std::min(kv_splits_t16, 8) : kv_splits_t16);
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
+
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+        // 2r. RDNA2 rocBLAS FP32 matrix-multiply prefill attention (exact; T >= kGemmAttnMinT).
+        bool gemm_verify_pending = false;
+        if (T >= kGemmAttnMinT && gqa16_std &&
+            run_gemm_prefill_attention(w, l, T, sw_win, kv_cap, lkv, attn_scale)) {
+            if (!gemm_attn_verify) return;
+            const size_t n = static_cast<size_t>(T) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
+            gemm_verify_a.resize(n);
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(gemm_verify_a.data(), w.attn_out, n * sizeof(float),
+                                               cudaMemcpyDeviceToHost, w.stream));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            gemm_verify_pending = true;
+        }
+        struct GemmVerifyAtExit {
+            GlimmerEngine::Impl& self; DeviceWorkspace& w; bool on; bool swa; size_t n;
+            ~GemmVerifyAtExit() {
+                if (!on) return;
+                self.gemm_verify_b.resize(n);
+                if (cudaMemcpyAsync(self.gemm_verify_b.data(), w.attn_out, n * sizeof(float),
+                                    cudaMemcpyDeviceToHost, w.stream) != cudaSuccess ||
+                    cudaStreamSynchronize(w.stream) != cudaSuccess) {
+                    return;
+                }
+                const int k = swa ? 1 : 0;
+                for (size_t i = 0; i < n; ++i) {
+                    const double a = self.gemm_verify_a[i], b = self.gemm_verify_b[i], d = std::fabs(a - b);
+                    if (d > self.gemm_verify_max_diff[k]) self.gemm_verify_max_diff[k] = d;
+                    if (std::fabs(b) > self.gemm_verify_max_ref[k]) self.gemm_verify_max_ref[k] = std::fabs(b);
+                    self.gemm_verify_sq_diff[k] += d * d;
+                    self.gemm_verify_sq_ref[k] += b * b;
+                }
+            }
+        } gemm_verify_at_exit{*this, w, gemm_verify_pending, sw_win > 0,
+                              static_cast<size_t>(T) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim)};
+#endif
 
         // 2a. RDNA3 / RDNA3.5 / RDNA4 Wave32 FP16 WMMA FlashAttention-2 (Prefill T > 16, 13.6 KiB LDS).
         if (T > 16 && gqa16_std && w.has_wmma &&
@@ -3589,6 +3759,7 @@ struct GlimmerEngine::Impl {
             GLIMMER_CUDA_CHECK(cudaSetDevice(d));
             kernels::k_set_int<<<1, 1, 0, ws[d].stream>>>(ws[d].d_pos, pos0);
         }
+        solo_pos0 = pos0;
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaMemcpyAsync(ws[0].res, emb_f32,
                                            static_cast<size_t>(T) * static_cast<size_t>(H) * sizeof(float),
@@ -3611,6 +3782,7 @@ struct GlimmerEngine::Impl {
         }
         const int H = model.cfg.n_embd;
         const bool gpu_emb = can_gpu_embed() && model.num_gpus == 1 && T <= kMaxSoloVerify;
+        solo_pos0 = pos0;
         if (gpu_emb) {
             wait_h_tok();
             std::memcpy(h_tok_ids.get(), token_ids, static_cast<size_t>(T) * sizeof(int32_t));
@@ -5646,8 +5818,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
-        if (!is_last && pos0_override < 0 && impl_->swa_ckpt_every > 0 &&
-            (pos / impl_->swa_ckpt_every) != ((pos - chunk) / impl_->swa_ckpt_every)) {
+        if (!is_last && pos0_override < 0 && impl_->swa_ckpt_due(pos, chunk)) {
             impl_->save_swa_ckpt(pos);
         }
 #ifdef _WIN32
@@ -5687,6 +5858,26 @@ std::vector<int32_t> GlimmerEngine::generate(
             }
         }
 #endif
+    }
+    if (impl_->gemm_attn_debug && (impl_->gemm_attn_calls[0] + impl_->gemm_attn_calls[1]) > 0) {
+        std::fprintf(stderr,
+                     "[glimmer] gemm-attn: global %.1f ms over %lld layer-chunks, sliding-window %.1f ms over %lld layer-chunks\n",
+                     impl_->gemm_attn_ms[0], impl_->gemm_attn_calls[0],
+                     impl_->gemm_attn_ms[1], impl_->gemm_attn_calls[1]);
+        impl_->gemm_attn_ms[0] = impl_->gemm_attn_ms[1] = 0.0;
+        impl_->gemm_attn_calls[0] = impl_->gemm_attn_calls[1] = 0;
+        if (impl_->gemm_attn_verify) {
+            for (int k = 0; k < 2; ++k) {
+                std::fprintf(stderr,
+                             "[glimmer] gemm-attn verify (%s): max |diff| %.3g, max |tiled| %.3g, rms diff / rms tiled %.3g\n",
+                             k == 0 ? "global" : "sliding-window",
+                             impl_->gemm_verify_max_diff[k], impl_->gemm_verify_max_ref[k],
+                             impl_->gemm_verify_sq_ref[k] > 0.0
+                                 ? std::sqrt(impl_->gemm_verify_sq_diff[k] / impl_->gemm_verify_sq_ref[k]) : 0.0);
+                impl_->gemm_verify_max_diff[k] = impl_->gemm_verify_max_ref[k] = 0.0;
+                impl_->gemm_verify_sq_diff[k] = impl_->gemm_verify_sq_ref[k] = 0.0;
+            }
+        }
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
     // One token before the prompt's end: a follow-up, and the same prompt sent again, both resume here.
