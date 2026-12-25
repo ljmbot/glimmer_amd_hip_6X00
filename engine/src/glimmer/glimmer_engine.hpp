@@ -66,6 +66,7 @@ struct GlimmerEngineOptions {
     KvMode kv_mode = KvMode::Auto;          // Global layer KV format (Auto picks optimal per VRAM/arch)
     KvMode swa_kv_mode = KvMode::Auto;      // Local SWA layer KV format (Auto = FP16, or Q8_0 on high-C pressure)
     bool elastic = false;
+    bool elastic_explicit = false;          // true when --elastic was given; otherwise the HIP engine picks (ON for one RDNA2 card)
     int kv_init_tokens = 4096;
     int parallel_slots = 1;                 // 1..64 concurrent slots (C1..C64 continuous batching)
     int prefill_chunk = 0;                  // 0 = auto from planner (256 tight, 512/1024 ample)

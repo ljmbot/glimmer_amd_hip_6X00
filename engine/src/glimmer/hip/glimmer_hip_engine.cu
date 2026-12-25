@@ -68,6 +68,28 @@ struct VmmBuffer {
     size_t mapped_bytes = 0;
     size_t gran = 0;
     int dev = 0;
+    // Copy-growth mode: ROCm on Linux reports no VMM (hipDeviceAttributeVirtualMemoryManagementSupported
+    // == 0), so the buffer is a plain allocation that grows by allocate + copy + free.  `base` MOVES on
+    // growth: callers must re-read it after ensure_mapped() and drop anything that captured the old one.
+    bool copy_mode = false;
+
+    bool init_copy(int device, size_t total_bytes, size_t init_bytes) {
+        release();
+        dev = device;
+        if (hipSetDevice(dev) != hipSuccess) return false;
+        const size_t first = std::min(total_bytes, std::max<size_t>(init_bytes, 4096u));
+        void* p = nullptr;
+        if (hipMalloc(&p, first) != hipSuccess || !p) {
+            (void)hipGetLastError();
+            return false;
+        }
+        copy_mode = true;
+        base = reinterpret_cast<uintptr_t>(p);
+        reserved_bytes = total_bytes;
+        mapped_bytes = first;
+        gran = 1;
+        return true;
+    }
 
     bool init(int device, size_t total_bytes, size_t init_bytes) {
         release();
@@ -90,6 +112,26 @@ struct VmmBuffer {
     bool ensure_mapped(size_t need_bytes) {
         if (need_bytes <= mapped_bytes) return true;
         if (base == 0 || gran == 0) return false;
+        if (copy_mode) {
+            // The caller has synchronized every stream that reads or writes this buffer.
+            const size_t want = std::min(need_bytes, reserved_bytes);
+            if (want <= mapped_bytes) return true;
+            if (hipSetDevice(dev) != hipSuccess) return false;
+            void* p = nullptr;
+            if (hipMalloc(&p, want) != hipSuccess || !p) {
+                (void)hipGetLastError();
+                return false;
+            }
+            if (hipMemcpy(p, reinterpret_cast<void*>(base), mapped_bytes, hipMemcpyDeviceToDevice) != hipSuccess) {
+                (void)hipGetLastError();
+                (void)hipFree(p);
+                return false;
+            }
+            (void)hipFree(reinterpret_cast<void*>(base));
+            base = reinterpret_cast<uintptr_t>(p);
+            mapped_bytes = want;
+            return true;
+        }
         const size_t clamped = std::min(need_bytes, reserved_bytes);
         const int64_t want_chunks = static_cast<int64_t>((clamped + gran - 1) / gran);
         const int64_t cur_chunks = range.mapped_prefix();
@@ -105,8 +147,39 @@ struct VmmBuffer {
         return true;
     }
 
+    // Copy mode only: give back everything past keep_bytes (allocate + copy + free; `base` MOVES).
+    // The caller has synchronized every stream that reads or writes this buffer.
+    bool shrink_copy(size_t keep_bytes) {
+        if (!copy_mode || base == 0) return false;
+        const size_t want = std::max<size_t>(keep_bytes, 4096u);
+        if (want >= mapped_bytes) return true;
+        if (hipSetDevice(dev) != hipSuccess) return false;
+        void* p = nullptr;
+        if (hipMalloc(&p, want) != hipSuccess || !p) {
+            (void)hipGetLastError();
+            return false;
+        }
+        if (hipMemcpy(p, reinterpret_cast<void*>(base), want, hipMemcpyDeviceToDevice) != hipSuccess) {
+            (void)hipGetLastError();
+            (void)hipFree(p);
+            return false;
+        }
+        (void)hipFree(reinterpret_cast<void*>(base));
+        base = reinterpret_cast<uintptr_t>(p);
+        mapped_bytes = want;
+        return true;
+    }
+
     void release() {
-        range.release();
+        if (copy_mode) {
+            if (base != 0) {
+                (void)hipSetDevice(dev);
+                (void)hipFree(reinterpret_cast<void*>(base));
+            }
+            copy_mode = false;
+        } else {
+            range.release();
+        }
         base = 0;
         reserved_bytes = 0;
         mapped_bytes = 0;
@@ -119,16 +192,16 @@ struct VmmBuffer {
     VmmBuffer& operator=(const VmmBuffer&) = delete;
     VmmBuffer(VmmBuffer&& o) noexcept
         : range(std::move(o.range)), base(o.base), reserved_bytes(o.reserved_bytes),
-          mapped_bytes(o.mapped_bytes), gran(o.gran), dev(o.dev) {
-        o.base = 0; o.reserved_bytes = 0; o.mapped_bytes = 0; o.gran = 0;
+          mapped_bytes(o.mapped_bytes), gran(o.gran), dev(o.dev), copy_mode(o.copy_mode) {
+        o.base = 0; o.reserved_bytes = 0; o.mapped_bytes = 0; o.gran = 0; o.copy_mode = false;
     }
     VmmBuffer& operator=(VmmBuffer&& o) noexcept {
         if (this != &o) {
             release();
             range = std::move(o.range);
             base = o.base; reserved_bytes = o.reserved_bytes;
-            mapped_bytes = o.mapped_bytes; gran = o.gran; dev = o.dev;
-            o.base = 0; o.reserved_bytes = 0; o.mapped_bytes = 0; o.gran = 0;
+            mapped_bytes = o.mapped_bytes; gran = o.gran; dev = o.dev; copy_mode = o.copy_mode;
+            o.base = 0; o.reserved_bytes = 0; o.mapped_bytes = 0; o.gran = 0; o.copy_mode = false;
         }
         return *this;
     }
@@ -689,6 +762,8 @@ struct GlimmerEngine::Impl {
     kernels::KvCacheFmt global_kv_fmt = kernels::KvCacheFmt::Fp16;
     kernels::KvCacheFmt swa_kv_fmt = kernels::KvCacheFmt::Fp16;
     bool elastic = false;
+    bool elastic_copy = false;   // elastic global KV grows by copy (HIP without VMM): KV base pointers move
+    bool kv_static_fallback = false; // the full KV was allocated at start because it would not fit later
     bool use_kv_split = true;
     int kv_init_tokens = 4096;
     int kv_mapped_tokens = 0;
@@ -700,6 +775,21 @@ struct GlimmerEngine::Impl {
     int kMaxChunk = 256;
     int kv_splits_t1 = 64;
     int kv_splits_t16 = 32;
+    // RDNA2: token count from which a projection goes through the rocBLAS FP16 tile path instead of the
+    // DP4A multi-token GEMV.  Measured on gfx1030 (30B IQ3_S mix): rocBLAS costs ~0.6 s per chunk plus
+    // ~2 ms per token; the DP4A GEMV ~30 ms plus ~5.5 ms per token once the IQ* weights are repacked
+    // (cross at ~190 tokens) and ~9 ms per token on the native IQ* layouts (cross below 100).
+    // GLIMMER_RDNA2_ROCBLAS_MIN_T pins it.
+    int rdna2_rocblas_min_t = 64;
+    bool rdna2_rocblas_min_t_fixed = false;
+    size_t iq_repack_candidates = 0;
+
+    void update_rdna2_rocblas_min_t() noexcept {
+        if (rdna2_rocblas_min_t_fixed) return;
+        const bool mostly_repacked = iq_repack_candidates > 0 &&
+                                     repacked_entries.size() * 5u >= iq_repack_candidates * 4u;
+        rdna2_rocblas_min_t = mostly_repacked ? 176 : 64;
+    }
     bool use_fast_exp2 = false;
     bool disable_tc16 = false;
     bool use_fp8_prefill = false;
@@ -899,9 +989,14 @@ struct GlimmerEngine::Impl {
     bool use_rdna2_dp4a_proj(const DeviceWorkspace& w, int T) const noexcept {
         if (w.has_wmma) return false;
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
-        if (w.rb_handle != nullptr && T >= 64) return false;
+        if (w.rb_handle != nullptr && T >= rdna2_rocblas_min_t) return false;
 #endif
         return true;
+    }
+
+    // True when a T-token projection leaves the DP4A GEMV for the rocBLAS FP16 tile path (RDNA2 only).
+    bool rdna2_uses_rocblas_at(const DeviceWorkspace& w, int T) const noexcept {
+        return !w.has_wmma && !use_rdna2_dp4a_proj(w, T);
     }
 
     bool will_use_q8_1_proj(const DeviceWorkspace& w, const GpuMatrix& mat, int T,
@@ -1068,6 +1163,10 @@ struct GlimmerEngine::Impl {
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T16"); e && *e) {
             kv_splits_t16 = std::max(1, std::min(DeviceWorkspace::kMaxKvSplits, std::atoi(e)));
         }
+        if (const char* e = std::getenv("GLIMMER_RDNA2_ROCBLAS_MIN_T"); e && *e) {
+            rdna2_rocblas_min_t = std::max(17, std::atoi(e));
+            rdna2_rocblas_min_t_fixed = true;
+        }
         if (const char* e = std::getenv("GLIMMER_SPEC_MODE");
             e && (std::strcmp(e, "ze") == 0 || std::strcmp(e, "ZE") == 0)) {
             use_ze_spec = true;
@@ -1076,6 +1175,23 @@ struct GlimmerEngine::Impl {
             const int v = std::atoi(e);
             if (v == 16 || v == 32 || v == 64) tc16_bm_mode = v;
         }
+
+        // GLIMMER_VRAM_DEBUG=1: print device 0's free VRAM after each start-up stage.
+        const bool vram_debug = (std::getenv("GLIMMER_VRAM_DEBUG") != nullptr &&
+                                 std::atoi(std::getenv("GLIMMER_VRAM_DEBUG")) != 0);
+        auto vram_note = [&](const char* stage) {
+            if (!vram_debug) return;
+            size_t free_b = 0, total_b = 0;
+            if (cudaSetDevice(0) != cudaSuccess || cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                (void)cudaGetLastError();
+                return;
+            }
+            std::fprintf(stderr, "[glimmer][vram] %-22s free=%8.1f MiB of %.1f MiB (weights=%.1f MiB workspace=%.1f MiB)\n",
+                         stage, static_cast<double>(free_b) / (1024.0 * 1024.0),
+                         static_cast<double>(total_b) / (1024.0 * 1024.0),
+                         static_cast<double>(model.vram_bytes[0]) / (1024.0 * 1024.0),
+                         static_cast<double>(ws[0].alloc_bytes) / (1024.0 * 1024.0));
+        };
 
         // 1. Probe CUDA devices & Host RAM for whole-PC placement planning.
         int dev_count = 0;
@@ -1127,6 +1243,18 @@ struct GlimmerEngine::Impl {
         bool selector_bf16_ok = false;
         prescan_gguf_for_planner(opts.target_gguf, opts.draft_gguf, preq, selector_bf16_ok);
         const GlimmerPlacementPlan plan = plan_glimmer_placement(preq);
+
+        // Elastic global KV default: an explicit --elastic wins, then GLIMMER_ELASTIC=0|1, then ON for one
+        // discrete RDNA2 card serving one slot.  There the static global KV pool of a large --ctx takes the
+        // VRAM the lossless IQ repack needs, and the repack is what decides decode speed.
+        if (!opts.elastic_explicit) {
+            if (const char* e = std::getenv("GLIMMER_ELASTIC"); e && *e) {
+                elastic = (std::atoi(e) != 0);
+            } else if (plan.arch == GlimmerArchClass::Rdna2 && !preq.is_uma &&
+                       opts.gpus == 1 && parallel_slots == 1) {
+                elastic = true;
+            }
+        }
 
         // 2. Resolve final runtime options (honoring explicit user overrides over Auto).
         if (opts.kv_mode != KvMode::Auto) {
@@ -1215,7 +1343,11 @@ struct GlimmerEngine::Impl {
         }
 
         // 4. Load target (+ optional DFlash-2 draft) weights with placement options.
+        vram_note("before weights");
         model.load(opts.target_gguf, opts.draft_gguf, opts.gpus, split_override, load_opts);
+        vram_note("after weights");
+        consolidate_static_weights();
+        vram_note("after weight slabs");
 
         // 5. Validate loaded model dimensions & contracts.
         const auto& cfg = model.cfg;
@@ -1605,6 +1737,7 @@ struct GlimmerEngine::Impl {
                 }
             }
 
+            if (d == 0) vram_note("after workspace");
             // Allocate KV caches: either Paged Multi-Request pools (parallel_slots > 1) or Solo pools (C1).
             const size_t global_row_bytes = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
             const size_t swa_row_bytes    = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
@@ -1681,13 +1814,19 @@ struct GlimmerEngine::Impl {
                     const size_t rb = is_full ? global_row_bytes : swa_row_bytes;
                     const int cap = is_full ? max_ctx : target_swa_alloc_cap;
                     const size_t total_bytes = static_cast<size_t>(cap) * rb;
-                    if (elastic && is_full && strata::nemochonk::nc_vmm_granularity(d) > 0) {
+                    if (elastic && is_full) {
                         const size_t init_bytes = static_cast<size_t>(std::min(cap, kv_init_tokens)) * rb;
-                        if (!w.vmm_k[l].init(d, total_bytes, init_bytes) ||
-                            !w.vmm_v[l].init(d, total_bytes, init_bytes)) {
-                            throw std::runtime_error("HIP VMM elastic KV allocation failed on layer " +
+                        const bool vmm_ok = strata::nemochonk::nc_vmm_granularity(d) > 0;
+                        const bool ok = vmm_ok
+                            ? (w.vmm_k[l].init(d, total_bytes, init_bytes) &&
+                               w.vmm_v[l].init(d, total_bytes, init_bytes))
+                            : (w.vmm_k[l].init_copy(d, total_bytes, init_bytes) &&
+                               w.vmm_v[l].init_copy(d, total_bytes, init_bytes));
+                        if (!ok) {
+                            throw std::runtime_error("HIP elastic KV allocation failed on layer " +
                                                      std::to_string(l));
                         }
+                        if (!vmm_ok) elastic_copy = true;
                         w.alloc_bytes += w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
                         void* pk = reinterpret_cast<void*>(w.vmm_k[l].base);
                         void* pv = reinterpret_cast<void*>(w.vmm_v[l].base);
@@ -1708,10 +1847,18 @@ struct GlimmerEngine::Impl {
                         w.cache_v8[l] = w.alloc<int8_t>(total_bytes);
                     }
                 }
-                if (elastic && strata::nemochonk::nc_vmm_granularity(d) > 0) kv_mapped_tokens = std::min(max_ctx, kv_init_tokens); else if (elastic) { elastic = false; std::fprintf(stderr, "[glimmer] HIP VMM unsupported on device %d; using static KV pool\n", d); }
+                if (elastic) {
+                    kv_mapped_tokens = std::min(max_ctx, kv_init_tokens);
+                    if (elastic_copy) {
+                        std::fprintf(stderr,
+                                     "[glimmer] elastic global KV on device %d: no HIP VMM, growing by copy "
+                                     "(%d of %d tokens allocated now)\n", d, kv_mapped_tokens, max_ctx);
+                    }
+                }
             }
         }
 
+        vram_note("after KV");
         // 10. Host pinned I/O buffers & zero-copy host-mapped embedding registration.
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         h_emb.alloc(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -1779,10 +1926,43 @@ struct GlimmerEngine::Impl {
             strata::glimmer::pdl::set_enabled(all_sm90);
         }
 
+        vram_note("after host buffers");
+        // Copy-growth elastic KV has to be able to reach max_ctx later.  The repacked weights give their
+        // extra bytes back on demand (evict_repacked_for_vram), so what must fit now, before the repack,
+        // is the rest of the global KV plus a floor.  When it does not fit, allocate all of it now: that
+        // is the static pool, and it fails here at start instead of in the middle of a conversation.
+        if (elastic_copy && !paged_batch_active && kv_mapped_tokens < max_ctx) {
+            const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+            bool fits = true;
+            for (int d = 0; d < model.num_gpus && fits; ++d) {
+                size_t rest = 0;
+                for (int l = 0; l < cfg.n_layers; ++l) {
+                    if (cfg.sw_pattern[l] != 0 || model.layers[l].device != d) continue;
+                    rest += 2u * static_cast<size_t>(max_ctx - kv_mapped_tokens) * rb;
+                }
+                size_t free_b = 0, total_b = 0;
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    fits = false;
+                } else if (free_b < rest + (768ull << 20)) {
+                    fits = false;
+                }
+            }
+            GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+            if (!fits) {
+                std::fprintf(stderr, "[glimmer] elastic global KV: the full %d-token KV does not fit beside a "
+                                     "reserve, allocating all of it now (static pool)\n", max_ctx);
+                ensure_kv_mapped(max_ctx);
+                kv_static_fallback = true;
+            }
+        }
+
         // 10b. Priority-ordered lossless VRAM-headroom IQ* -> fast zero-LUT block repacking (< 0.2s on GPU, 0 quality loss).
         target_gguf_path = opts.target_gguf;
         repack_iq_weights_on_gpu();
 
+        vram_note("after IQ repack");
         // 11. Populate EngineRuntimeInfo diagnostic summary.
         rt_info.arch_class = glimmer_arch_name(plan.arch);
         rt_info.global_kv_name = kv_mode_name(global_kv_mode);
@@ -1838,6 +2018,121 @@ struct GlimmerEngine::Impl {
         cudaSetDevice(0);
     }
 
+    // The ROCm runtime rounds every device allocation above 1 MiB up to a multiple of 2 MiB (measured on
+    // gfx1030 / ROCm 7.2.4: ~1 MiB lost per tensor on average).  Weight tensors that are never swapped
+    // (no IQ repack target) move into shared slabs here, right after the load and before anything keeps a
+    // weight pointer.  The slabs are owned by the engine; the moved matrices become views into them.
+    std::vector<void*> weight_slabs;
+
+    void consolidate_static_weights() {
+        const char* env = std::getenv("GLIMMER_WEIGHT_SLABS");
+        if (env && env[0] == '0') return;
+        if (model.num_gpus != 1) return;
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        cudaDeviceProp prop{};
+        if (cudaGetDeviceProperties(&prop, 0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return;
+        }
+        if (prop.integrated != 0) return; // UMA: no dedicated VRAM to win back
+
+        constexpr size_t kRound = 2ull << 20;      // runtime granularity above 1 MiB
+        constexpr size_t kMinBytes = 1ull << 20;   // smaller allocations use the runtime's 4 KiB fragment allocator
+        constexpr size_t kMaxBytes = 160ull << 20;
+        constexpr size_t kSlabBytes = 256ull << 20;
+        constexpr size_t kAlign = 4096;
+        constexpr size_t kTransientFloor = 512ull << 20;
+        auto round_up = [](size_t v, size_t a) { return (v + a - 1u) / a * a; };
+
+        std::vector<GpuMatrix*> all;
+        auto add = [&](GpuMatrix& m) {
+            if (m.d_ptr && m.bytes > 0 && m.device == 0) all.push_back(&m);
+        };
+        for (auto& lw : model.layers) {
+            add(lw.wq); add(lw.wk); add(lw.wv); add(lw.wkv); add(lw.wgate); add(lw.wo);
+            add(lw.wffn_gate); add(lw.wffn_up); add(lw.wffn_down);
+        }
+        add(model.output_weight); add(model.output_weight_draft);
+        add(model.df_fc); add(model.df_sel_hidden); add(model.df_sel_pred); add(model.df_sel_succ);
+        for (auto& dl : model.df_layers) {
+            add(dl.wq); add(dl.wk); add(dl.wv); add(dl.wo);
+            add(dl.wffn_gate); add(dl.wffn_up); add(dl.wffn_down);
+            add(dl.attn_conv_proj); add(dl.ffn_conv_proj);
+        }
+
+        std::vector<GpuMatrix*> movable;
+        for (GpuMatrix* m : all) {
+            if (!m->owns_mem || m->bytes <= kMinBytes || m->bytes > kMaxBytes) continue;
+            if (glimmer_repack_target_qtype(m->qtype) != 0) continue; // swapped by the IQ repack / eviction
+            if (m->d_nvfp4_fp4 || m->d_nvfp4_sf || m->d_repack) continue;
+            bool dup = false;
+            for (const GpuMatrix* o : movable) dup = dup || (o->d_ptr == m->d_ptr);
+            if (!dup) movable.push_back(m);
+        }
+        if (movable.size() < 2) return;
+
+        struct Moved { const uint8_t* old_ptr; size_t bytes; uint8_t* new_ptr; };
+        std::vector<Moved> moved;
+        std::vector<const GpuMatrix*> moved_mats;
+        size_t rounded_before = 0, rounded_after = 0;
+
+        size_t i = 0;
+        while (i < movable.size()) {
+            size_t j = i, slab_bytes = 0;
+            while (j < movable.size()) {
+                const size_t nb = round_up(movable[j]->bytes, kAlign);
+                if (j > i && slab_bytes + nb > kSlabBytes) break;
+                slab_bytes += nb;
+                ++j;
+            }
+            if (j - i < 2) break; // a slab with one tensor saves nothing
+            size_t free_b = 0, total_b = 0;
+            if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess || free_b < slab_bytes + kTransientFloor) {
+                (void)cudaGetLastError();
+                break;
+            }
+            void* slab = nullptr;
+            if (cudaMalloc(&slab, slab_bytes) != cudaSuccess || !slab) {
+                (void)cudaGetLastError();
+                break;
+            }
+            weight_slabs.push_back(slab);
+            model.vram_bytes[0] += slab_bytes;
+            rounded_after += round_up(slab_bytes, kRound);
+            size_t off = 0;
+            for (size_t k = i; k < j; ++k) {
+                GpuMatrix* m = movable[k];
+                uint8_t* dst = static_cast<uint8_t*>(slab) + off;
+                GLIMMER_CUDA_CHECK(cudaMemcpy(dst, m->d_ptr, m->bytes, cudaMemcpyDeviceToDevice));
+                moved.push_back(Moved{static_cast<const uint8_t*>(m->d_ptr), m->bytes, dst});
+                moved_mats.push_back(m);
+                rounded_before += round_up(m->bytes, kRound);
+                model.replace_gpu_alloc(0, m->d_ptr, nullptr, m->bytes, 0u); // frees the old tensor
+                m->d_ptr = dst;
+                m->owns_mem = false;
+                off += round_up(m->bytes, kAlign);
+            }
+            i = j;
+        }
+        if (moved.empty()) return;
+
+        // Re-point views into moved tensors (stacked wk/wv, draft LM head alias).
+        for (GpuMatrix* m : all) {
+            if (std::find(moved_mats.begin(), moved_mats.end(), m) != moved_mats.end()) continue;
+            const uint8_t* p = static_cast<const uint8_t*>(m->d_ptr);
+            for (const Moved& mv : moved) {
+                if (p >= mv.old_ptr && p < mv.old_ptr + mv.bytes) {
+                    m->d_ptr = mv.new_ptr + (p - mv.old_ptr);
+                    break;
+                }
+            }
+        }
+        std::fprintf(stderr, "[glimmer] weight slabs: %zu static tensors in %zu slabs (%.1f MiB of 2 MiB "
+                             "allocation rounding won back)\n",
+                     moved.size(), weight_slabs.size(),
+                     (static_cast<double>(rounded_before) - static_cast<double>(rounded_after)) / (1024.0 * 1024.0));
+    }
+
     static int iq_repack_qtype_prio(int qt) noexcept {
         switch (qt) {
             case 29: return 70; // IQ1_M (slowest -> 2.3x gain)
@@ -1847,6 +2142,22 @@ struct GlimmerEngine::Impl {
             case 18: return 40; // IQ3_XXS
             case 22: return 30; // IQ2_S
             case 21: return 20; // IQ3_S
+            default: return 0;
+        }
+    }
+
+    // RDNA2 has no WMMA path, so every decode projection is a DP4A GEMV and VRAM is what limits the repack.
+    // Order by time saved per extra byte instead (measured on gfx1030 at verify width 5: native GB/s
+    // IQ1_M 50, IQ1_S 58, IQ2_XS 97, IQ2_XXS 99, IQ2_S 108, IQ3_XXS 131, IQ3_S 141; repacked 300-400).
+    static int iq_repack_qtype_prio_rdna2(int qt) noexcept {
+        switch (qt) {
+            case 29: return 70; // IQ1_M
+            case 19: return 60; // IQ1_S
+            case 22: return 50; // IQ2_S
+            case 21: return 45; // IQ3_S
+            case 17: return 40; // IQ2_XS
+            case 18: return 30; // IQ3_XXS
+            case 16: return 20; // IQ2_XXS
             default: return 0;
         }
     }
@@ -1865,6 +2176,9 @@ struct GlimmerEngine::Impl {
             int priority = 0;
         };
         std::vector<Cand> cands;
+        // Same repacked format per source type for FFN and attention, so on RDNA2 the tensor category
+        // does not change the gain per byte: keep only a small bias so that ties go to the FFN.
+        const bool rdna2_order = (model.num_gpus == 1 && !ws[0].has_wmma && !ws[0].is_uma);
         auto consider = [&](GpuMatrix& m, const std::string& name, int cat_prio) {
             if (!m.d_ptr || !m.owns_mem || m.n_in <= 0 || m.n_out <= 0 || (m.n_in & 255) != 0) return;
             const int dst_qt = glimmer_repack_target_qtype(m.qtype);
@@ -1873,7 +2187,9 @@ struct GlimmerEngine::Impl {
             if (rb == 0) return;
             const size_t nb = rb * static_cast<size_t>(m.n_out);
             const size_t delta = (nb > m.bytes) ? (nb - m.bytes) : 0u;
-            cands.push_back(Cand{&m, name, m.device, dst_qt, nb, delta, cat_prio + iq_repack_qtype_prio(m.qtype)});
+            const int prio = rdna2_order ? (iq_repack_qtype_prio_rdna2(m.qtype) * 10 + cat_prio / 200)
+                                         : (cat_prio + iq_repack_qtype_prio(m.qtype));
+            cands.push_back(Cand{&m, name, m.device, dst_qt, nb, delta, prio});
         };
 
         for (int l = 0; l < model.cfg.n_layers; ++l) {
@@ -1909,9 +2225,17 @@ struct GlimmerEngine::Impl {
                 (void)cudaGetLastError();
                 continue;
             }
-            const size_t reserve = ws[d].is_uma
+            // With a copy-growth elastic KV nothing else allocates after start-up (checked with an
+            // allocation trace), and KV growth takes repacked weights back when it needs the room
+            // (evict_repacked_for_vram keeps 512 MiB free), so the reserve only has to cover that floor
+            // plus the first growth steps.  GLIMMER_IQ_REPACK_RESERVE_MIB overrides it.
+            size_t reserve = ws[d].is_uma
                 ? std::max<size_t>(4ull << 30, total_b / 8u)
-                : std::max<size_t>(768ull << 20, total_b / 16u);
+                : (elastic_copy ? (640ull << 20) : std::max<size_t>(768ull << 20, total_b / 16u));
+            if (const char* env_res = std::getenv("GLIMMER_IQ_REPACK_RESERVE_MIB")) {
+                const long long mib = std::atoll(env_res);
+                if (mib >= 0) reserve = static_cast<size_t>(mib) << 20;
+            }
             size_t budget = (free_b > reserve) ? (free_b - reserve) : 0u;
 
             for (auto& c : cands) {
@@ -1965,6 +2289,9 @@ struct GlimmerEngine::Impl {
             }
         }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        // A later pass (maybe_shrink_kv) only sees the matrices that are still in their native layout.
+        iq_repack_candidates = cands.size() + repacked_entries.size() - static_cast<size_t>(total_repacked);
+        update_rdna2_rocblas_min_t();
         const double dt = now_sec() - t0;
         std::fprintf(stderr,
                      "[glimmer] iq_repack: repacked=%d/%zu mats (+%.2fGiB, %.3fs, free=%.2fGiB)\n",
@@ -2018,6 +2345,7 @@ struct GlimmerEngine::Impl {
         }
         if (evicted > 0) {
             destroy_captured_graphs();
+            update_rdna2_rocblas_min_t();
             rt_info.vram_bytes[dev] = model.vram_bytes[dev] + ws[dev].alloc_bytes;
             std::fprintf(stderr, "[glimmer] iq_repack: evicted %d mats on dev %d (freed %.1fMiB for KV)\n",
                          evicted, dev, static_cast<double>(freed) / (1024.0 * 1024.0));
@@ -2071,6 +2399,11 @@ struct GlimmerEngine::Impl {
         h_df_ids_sel.reset();
         h_df_cand_q_sel.reset();
         for (int d = 0; d < model.num_gpus; ++d) ws[d].free_all();
+        if (!weight_slabs.empty()) {
+            cudaSetDevice(0);
+            for (void* p : weight_slabs) cudaFree(p);
+            weight_slabs.clear();
+        }
     }
 
     // ---- Unified Cleanroom Matrix Projection (Float / Q8_1 GEMV / Wide TC16 / 32 MiB Tiled TC Prefill) ----
@@ -3212,12 +3545,27 @@ struct GlimmerEngine::Impl {
         if (!elastic || paged_batch_active || needed_tokens <= kv_mapped_tokens) return;
         const auto& cfg = model.cfg;
         const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
-        const int target_tokens = std::min(max_ctx, needed_tokens);
+        int target_tokens = std::min(max_ctx, needed_tokens);
+        if (elastic_copy) {
+            // Each growth reallocates and copies every global layer's K and V, so grow geometrically
+            // (x1.5, 2048-token steps): a 262144-token context is reached in about ten steps.
+            const int64_t geo = static_cast<int64_t>(kv_mapped_tokens) + (kv_mapped_tokens >> 1);
+            const int64_t want = std::max<int64_t>(needed_tokens, geo);
+            target_tokens = static_cast<int>(std::min<int64_t>(max_ctx, (want + 2047) / 2048 * 2048));
+            // The copy reads the old buffers: nothing may still be writing them.
+            for (int d = 0; d < model.num_gpus; ++d) {
+                GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+                if (ws[d].stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+            }
+        }
         const size_t need_bytes = static_cast<size_t>(target_tokens) * rb;
+        bool moved = false;
         for (int l = 0; l < cfg.n_layers; ++l) {
             if (cfg.sw_pattern[l] != 0) continue;
             const int d = model.layers[l].device;
             auto& w = ws[d];
+            const uintptr_t base_k0 = w.vmm_k[l].base;
+            const uintptr_t base_v0 = w.vmm_v[l].base;
             const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             const size_t add_est = (need_bytes * 2u > prev) ? (need_bytes * 2u - prev) : 0u;
             if (add_est > 0 && !repacked_entries.empty()) {
@@ -3235,13 +3583,82 @@ struct GlimmerEngine::Impl {
                 ok = w.vmm_k[l].ensure_mapped(need_bytes) && w.vmm_v[l].ensure_mapped(need_bytes);
             }
             if (!ok) {
-                throw std::runtime_error("HIP VMM elastic KV grow failed on layer " + std::to_string(l));
+                throw std::runtime_error("HIP elastic KV grow failed on layer " + std::to_string(l));
             }
             const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
             w.alloc_bytes += (now - prev);
             rt_info.vram_bytes[d] = model.vram_bytes[d] + w.alloc_bytes;
+            if (w.vmm_k[l].base != base_k0 || w.vmm_v[l].base != base_v0) {
+                // Copy-growth moved the buffers: re-point the layer's cache at the new allocation.
+                void* pk = reinterpret_cast<void*>(w.vmm_k[l].base);
+                void* pv = reinterpret_cast<void*>(w.vmm_v[l].base);
+                if (global_kv_mode == KvMode::Fp16) {
+                    w.cache_k[l] = static_cast<__half*>(pk);
+                    w.cache_v[l] = static_cast<__half*>(pv);
+                } else {
+                    w.cache_k8[l] = static_cast<int8_t*>(pk);
+                    w.cache_v8[l] = static_cast<int8_t*>(pv);
+                }
+                moved = true;
+            }
+        }
+        // Captured graphs hold the old KV addresses in their kernel arguments.
+        if (moved) destroy_captured_graphs();
+        if (elastic_copy && std::getenv("GLIMMER_ELASTIC_DEBUG")) {
+            std::fprintf(stderr, "[glimmer] elastic KV: %d -> %d tokens (%.1f MiB global KV)\n",
+                         kv_mapped_tokens, target_tokens,
+                         static_cast<double>(need_bytes) * 2.0 * n_global_layers / (1024.0 * 1024.0));
         }
         kv_mapped_tokens = target_tokens;
+    }
+
+    // Copy-growth KV only ever grew: after one long conversation the global KV kept its size and the
+    // weights it had pushed out of the repacked layout stayed slow until a restart.  When a request
+    // needs at most half of the allocated KV and some weights are waiting for room, give the tail of
+    // the KV back (the tokens the request can still reuse are kept) and run the repack again.
+    void maybe_shrink_kv(int needed_tokens) {
+        if (!elastic_copy || kv_static_fallback || paged_batch_active) return;
+        if (iq_repack_candidates == 0 || repacked_entries.size() >= iq_repack_candidates) return;
+        const auto& cfg = model.cfg;
+        const int64_t want = std::max<int64_t>(needed_tokens, kv_init_tokens);
+        const int keep = static_cast<int>(std::min<int64_t>(max_ctx, (want + 2047) / 2048 * 2048));
+        if (static_cast<int64_t>(keep) * 2 > kv_mapped_tokens) return;
+
+        const size_t rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t keep_bytes = static_cast<size_t>(keep) * rb;
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            if (ws[d].stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] != 0) continue;
+            const int d = model.layers[l].device;
+            auto& w = ws[d];
+            const size_t prev = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+            // A failed shrink leaves that buffer at its old size, which is still large enough.
+            (void)w.vmm_k[l].shrink_copy(keep_bytes);
+            (void)w.vmm_v[l].shrink_copy(keep_bytes);
+            const size_t now = w.vmm_k[l].mapped_bytes + w.vmm_v[l].mapped_bytes;
+            w.alloc_bytes -= (prev - now);
+            void* pk = reinterpret_cast<void*>(w.vmm_k[l].base);
+            void* pv = reinterpret_cast<void*>(w.vmm_v[l].base);
+            if (global_kv_mode == KvMode::Fp16) {
+                w.cache_k[l] = static_cast<__half*>(pk);
+                w.cache_v[l] = static_cast<__half*>(pv);
+            } else {
+                w.cache_k8[l] = static_cast<int8_t*>(pk);
+                w.cache_v8[l] = static_cast<int8_t*>(pv);
+            }
+        }
+        std::fprintf(stderr, "[glimmer] elastic KV: %d -> %d tokens, repacking the weights that were waiting for room\n",
+                     kv_mapped_tokens, keep);
+        kv_mapped_tokens = keep;
+        repack_iq_weights_on_gpu();
+        // Captured graphs hold the old KV and weight addresses in their kernel arguments.
+        destroy_captured_graphs();
+        for (int d = 0; d < model.num_gpus; ++d) {
+            rt_info.vram_bytes[d] = model.vram_bytes[d] + ws[d].alloc_bytes;
+        }
     }
 
     // ---- Penalties & Verification Helpers ----
@@ -4149,7 +4566,8 @@ struct GlimmerEngine::Impl {
             target_swa_oldest = 0;
             draft_kv_oldest = 0;
             draft_kv_valid_from = 0;
-            ensure_kv_mapped(std::min(max_ctx, n_prompt + max_tokens));
+            // batch_step_impl asks for st.pos + 1 before each solo step, so copy-growth KV maps the prompt only.
+            ensure_kv_mapped(std::min(max_ctx, n_prompt + (elastic_copy ? 1 : max_tokens)));
 
             const bool pen_on = opts.penalties_active();
             const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
@@ -4624,6 +5042,7 @@ GlimmerEngine::GlimmerEngine(const std::string& target_gguf, const std::string& 
     opts.kv_mode = kv_mode;
     opts.swa_kv_mode = KvMode::Auto;
     opts.elastic = elastic;
+    opts.elastic_explicit = true;
     opts.kv_init_tokens = kv_init_tokens;
     opts.mmproj_path = mmproj_path;
     opts.mmproj_keep_ram = mmproj_keep_ram;
@@ -4986,7 +5405,17 @@ std::vector<int32_t> GlimmerEngine::generate(
     const bool use_dflash = impl_->model.df_cfg.enabled;
     const bool pen_on = opts.penalties_active();
     const bool greedy_fast = (opts.temperature <= 0.0f && !pen_on);
-    impl_->ensure_kv_mapped(start_pos + n_prompt + max_tokens + (use_dflash ? impl_->model.df_cfg.block_size : 0));
+    {
+        const int64_t df_pad = use_dflash ? impl_->model.df_cfg.block_size : 0;
+        // Copy-growth KV follows the context: every decode round asks for pos + W before it writes.
+        // Mapping all of max_tokens here would grow the KV to the whole context on the first request
+        // (the server sends the room that is left as max_tokens) and evict every repacked matrix.
+        const int64_t up_front = impl_->elastic_copy
+            ? static_cast<int64_t>(start_pos) + n_prompt + df_pad + Impl::kMaxSoloVerify
+            : static_cast<int64_t>(start_pos) + n_prompt + max_tokens + df_pad;
+        impl_->maybe_shrink_kv(static_cast<int>(std::min<int64_t>(up_front, impl_->max_ctx)));
+        impl_->ensure_kv_mapped(static_cast<int>(std::min<int64_t>(up_front, impl_->max_ctx)));
+    }
 
     int cached = 0;
     if (!impl_->kv_corrupted && !impl_->paged_batch_active && pos0_override < 0 &&
@@ -5169,6 +5598,27 @@ std::vector<int32_t> GlimmerEngine::generate(
     if (suffix_active) {
         impl_->suffix.reset(prompt_ids, tok);
     }
+    // RDNA2 (no WMMA) pays for verify width: a round costs about 30 ms + 5.4 ms per token of width on
+    // gfx1030, so one rejected Wide-32/64 guess costs as much as 4..12 DFlash-2 rounds.  Start a suffix
+    // run narrow and double the width only after a round whose whole block was accepted.
+    const bool suffix_slow_start = suffix_active && impl_->model.num_gpus == 1 && !impl_->ws[0].has_wmma;
+    constexpr int kSuffixSlowStartW = 8;
+    // Width 64 is only worth it when it stays on the DP4A path.
+    const int suffix_w_max = (suffix_slow_start && impl_->rdna2_uses_rocblas_at(impl_->ws[0], 64)) ? 32 : 64;
+    int suffix_w_cap = suffix_slow_start ? kSuffixSlowStartW : 64;
+    const bool suffix_debug = suffix_active && std::getenv("GLIMMER_SUFFIX_DEBUG") != nullptr;
+    auto suffix_note_width = [&](int W, int accepted, int offered) {
+        if (suffix_debug) {
+            std::fprintf(stderr, "[glimmer][suffix] W=%d accepted=%d offered=%d cap=%d cooldown=%d\n",
+                         W, accepted, offered, suffix_w_cap, impl_->suffix.miss_cooldown());
+        }
+        if (!suffix_slow_start) return;
+        if (accepted >= W - 1) {
+            suffix_w_cap = std::min(suffix_w_max, suffix_w_cap * 2);
+        } else if (accepted < std::min(W - 1, offered)) {
+            suffix_w_cap = kSuffixSlowStartW; // the guess diverged
+        }                                     // else: the source ran out, every real token was accepted
+    };
 
     auto emit_one_width1 = [&](bool capture_taps) -> bool {
         impl_->ensure_kv_mapped(pos + 1);
@@ -5229,7 +5679,7 @@ std::vector<int32_t> GlimmerEngine::generate(
             std::vector<int32_t> draft_ids;
             bool from_suffix = false;
             SuffixPeekResult sp{};
-            const int max_allowed_width = std::min(rem_ctx, max_wide_w);
+            const int max_allowed_width = std::min({rem_ctx, max_wide_w, suffix_w_cap});
             if (suffix_active && max_allowed_width >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
             }
@@ -5260,7 +5710,8 @@ std::vector<int32_t> GlimmerEngine::generate(
             } else if (sp.has_draft()) {
                 const int w_suf = SuffixDrafter::adaptive_width(
                     1 + sp.draft_len, std::min(rem_ctx, impl_->model.df_cfg.block_size));
-                if (w_suf >= 4) {
+                const bool high_conf = sp.from_cursor || sp.matched_ctx_len >= 4 || (sp.from_gen && sp.draft_len >= 7);
+                if (w_suf >= 4 && high_conf) {
                     draft_ids.resize(static_cast<size_t>(w_suf));
                     draft_ids[0] = tok;
                     for (int i = 1; i < w_suf; ++i) {
@@ -5343,7 +5794,14 @@ std::vector<int32_t> GlimmerEngine::generate(
                                          ? (sp.tentative_cursor + commit_n)
                                          : -1;
                 impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+                // Miss-cooldown hysteresis (same hooks as the CUDA engine).
+                if (from_suffix) {
+                    impl_->suffix.note_suffix_outcome(accepted);
+                } else {
+                    impl_->suffix.tick_dflash_round();
+                }
             }
+            if (from_suffix) suffix_note_width(W, accepted, sp.draft_len);
             ++stats.rounds;
             if (on_delta && !step_tokens.empty() && !on_delta(step_tokens)) break;
             if (hit_eos) break;
@@ -5355,7 +5813,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                pos < impl_->max_ctx) {
             const int rem_ctx = impl_->max_ctx - pos;
             const int rem_gen = max_tokens - static_cast<int>(generated.size());
-            const int max_allowed_width = std::min(rem_ctx, max_wide_w);
+            const int max_allowed_width = std::min({rem_ctx, max_wide_w, suffix_w_cap});
             SuffixPeekResult sp{};
             if (max_allowed_width >= 2 && rem_gen >= 2) {
                 sp = impl_->suffix.peek_result(tok, std::min(64, max_allowed_width));
@@ -5369,6 +5827,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 W = SuffixDrafter::adaptive_width(1 + sp.draft_len, std::min(max_allowed_width, 16));
             }
             if (W < 2) {
+                impl_->suffix.tick_dflash_round();
                 if (!emit_one_width1(/*capture_taps=*/false)) break;
                 continue;
             }
@@ -5435,7 +5894,9 @@ std::vector<int32_t> GlimmerEngine::generate(
                                      : -1;
             if (!step_tokens.empty()) {
                 impl_->suffix.commit(static_cast<int>(step_tokens.size()), step_tokens.data(), next_cur);
+                impl_->suffix.note_suffix_outcome(accepted);
             }
+            suffix_note_width(W, accepted, sp.draft_len);
             ++stats.rounds;
             if (on_delta && !step_tokens.empty() && !on_delta(step_tokens)) break;
             if (hit_eos) break;

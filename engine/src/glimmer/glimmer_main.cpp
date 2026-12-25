@@ -1655,6 +1655,7 @@ int main(int argc, char** argv) {
             } else if (a == "--elastic" && i + 1 < argc) {
                 const std::string v = argv[++i];
                 opts.elastic = (v == "1" || v == "on" || v == "true");
+                opts.elastic_explicit = true;
             } else if (a == "--kv-init" && i + 1 < argc) {
                 opts.kv_init_tokens = std::max(256, std::stoi(argv[++i]));
             } else if ((a == "--parallel" || a == "--batch") && i + 1 < argc) {
