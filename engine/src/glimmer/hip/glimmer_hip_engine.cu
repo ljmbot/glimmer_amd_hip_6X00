@@ -954,6 +954,7 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        swa_ckpts.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
@@ -1026,6 +1027,128 @@ struct GlimmerEngine::Impl {
             const int64_t evicted = static_cast<int64_t>(pos0) + T - target_swa_ring_cap;
             if (evicted > target_swa_oldest) target_swa_oldest = evicted;
         }
+    }
+
+    // ---- Sliding-window checkpoints (one request slot, one GPU) ------------------------------------
+    // The sliding-window layers keep a ring of the last sw_win + chunk positions only, so the prefix
+    // cache could resume a request only when it diverged inside that ring.  A follow-up after a long
+    // reply, an edited history or a compressed context diverges earlier, and the whole prompt was read
+    // again although the global layers still hold every position.  A checkpoint is the ring's last
+    // sw_win positions of every sliding-window layer, copied to RAM: one every swa_ckpt_every prompt
+    // tokens and one a token before each prompt's end.  Restoring it puts the ring back as it was when
+    // the context ended there, byte for byte, and the request resumes at that position.
+    struct SwaCkpt {
+        int pos = 0;                // rows of positions [pos - n, pos)
+        int n = 0;
+        std::vector<uint8_t> data;  // per sliding-window layer: n rows of K, then n rows of V
+    };
+    static constexpr int kSwaCkptMinPos = 4096;
+    std::vector<SwaCkpt> swa_ckpts; // ascending pos; all on the lineage of cached_prompt
+    bool swa_ckpt_on = true;
+    int swa_ckpt_every = 16384;
+    int swa_ckpt_max = 24;
+    bool swa_ckpt_debug = false;
+
+    bool swa_ckpt_usable() const {
+        return swa_ckpt_on && model.num_gpus == 1 && !paged_batch_active &&
+               target_swa_ring_cap > 0 && target_sw_win > 0;
+    }
+
+    size_t swa_ckpt_bytes(int n) const {
+        const auto& cfg = model.cfg;
+        size_t layers = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) layers += (cfg.sw_pattern[l] != 0) ? 1 : 0;
+        return layers * 2 * static_cast<size_t>(n) * kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+    }
+
+    // Copies rows [pos - n, pos) of every sliding-window layer between the ring and `buf`.
+    void swa_ckpt_copy(int pos, int n, uint8_t* buf, bool to_host) {
+        const auto& cfg = model.cfg;
+        auto& w = ws[0];
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        const size_t rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const int cap = target_swa_ring_cap;
+        const int slot0 = kernels::sw_slot_fast(pos - n, cap, kernels::sw_pow2_mask(cap));
+        const int run1 = std::min(n, cap - slot0);
+        size_t off = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            for (int kv = 0; kv < 2; ++kv) {
+                uint8_t* ring = (swa_kv_mode == KvMode::Fp16)
+                    ? reinterpret_cast<uint8_t*>(kv == 0 ? w.cache_k[l] : w.cache_v[l])
+                    : reinterpret_cast<uint8_t*>(kv == 0 ? w.cache_k8[l] : w.cache_v8[l]);
+                const int slots[2] = {slot0, 0};
+                const int rows[2] = {run1, n - run1};
+                for (int r = 0; r < 2; ++r) {
+                    if (rows[r] <= 0) continue;
+                    uint8_t* dev = ring + static_cast<size_t>(slots[r]) * rb;
+                    const size_t bytes = static_cast<size_t>(rows[r]) * rb;
+                    if (to_host) {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(buf + off, dev, bytes, cudaMemcpyDeviceToHost, w.stream));
+                    } else {
+                        GLIMMER_CUDA_CHECK(cudaMemcpyAsync(dev, buf + off, bytes, cudaMemcpyHostToDevice, w.stream));
+                    }
+                    off += bytes;
+                }
+            }
+        }
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+    }
+
+    // Saves the ring as it is for a context ending at `pos` (at most the current end; its rows must
+    // still be in the ring).
+    void save_swa_ckpt(int pos) {
+        if (!swa_ckpt_usable() || pos < kSwaCkptMinPos) return;
+        const int n = std::min(pos, target_sw_win);
+        if (static_cast<int64_t>(pos) - n < target_swa_oldest) return;
+        for (const auto& c : swa_ckpts) {
+            if (c.pos == pos) return;
+        }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream)); // so the time below is the copy alone
+        const double t0 = now_sec();
+        SwaCkpt c;
+        c.pos = pos;
+        c.n = n;
+        c.data.resize(swa_ckpt_bytes(n));
+        swa_ckpt_copy(pos, n, c.data.data(), true);
+        const size_t bytes = c.data.size();
+        auto at = swa_ckpts.begin();
+        while (at != swa_ckpts.end() && at->pos < pos) ++at;
+        swa_ckpts.insert(at, std::move(c));
+        // Over the limit: drop the one whose loss leaves the smallest gap, never the newest.
+        while (static_cast<int>(swa_ckpts.size()) > std::max(1, swa_ckpt_max)) {
+            size_t drop = 0;
+            int64_t best_gap = std::numeric_limits<int64_t>::max();
+            for (size_t i = 0; i + 1 < swa_ckpts.size(); ++i) {
+                const int64_t lo = (i == 0) ? 0 : swa_ckpts[i - 1].pos;
+                const int64_t gap = static_cast<int64_t>(swa_ckpts[i + 1].pos) - lo;
+                if (gap < best_gap) { best_gap = gap; drop = i; }
+            }
+            swa_ckpts.erase(swa_ckpts.begin() + static_cast<std::ptrdiff_t>(drop));
+        }
+        if (swa_ckpt_debug) {
+            std::fprintf(stderr, "[glimmer] sliding-window checkpoint at %d (%.1f MiB, %.1f ms, %zu kept)\n",
+                         pos, static_cast<double>(bytes) / (1024.0 * 1024.0), (now_sec() - t0) * 1000.0,
+                         swa_ckpts.size());
+        }
+    }
+
+    void drop_swa_ckpts_after(int pos) {
+        while (!swa_ckpts.empty() && swa_ckpts.back().pos > pos) swa_ckpts.pop_back();
+    }
+
+    // Restores the newest checkpoint at or before `max_pos`; returns its position, 0 when there is none.
+    int restore_swa_ckpt(int max_pos) {
+        if (!swa_ckpt_usable()) return 0;
+        const SwaCkpt* best = nullptr;
+        for (const auto& c : swa_ckpts) {
+            if (c.pos <= max_pos) best = &c;
+        }
+        if (best == nullptr) return 0;
+        swa_ckpt_copy(best->pos, best->n, const_cast<uint8_t*>(best->data.data()), false);
+        target_swa_oldest = static_cast<int64_t>(best->pos) - best->n;
+        return best->pos;
     }
 
     void note_draft_kv_write(int pos0, int T) {
@@ -1155,6 +1278,12 @@ struct GlimmerEngine::Impl {
         if (parallel_slots > 1 && opts.gpus > 1) {
             throw std::runtime_error("Multi-request continuous batching (--parallel > 1) requires --gpus 1");
         }
+        // Sliding-window checkpoints: GLIMMER_SWA_CKPT=0 off; _EVERY tokens between the periodic ones
+        // (0: only at prompt ends); _MAX kept in RAM; _DEBUG=1 prints each one.
+        if (const char* e = std::getenv("GLIMMER_SWA_CKPT"); e && *e) swa_ckpt_on = (std::atoi(e) != 0);
+        if (const char* e = std::getenv("GLIMMER_SWA_CKPT_EVERY"); e && *e) swa_ckpt_every = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("GLIMMER_SWA_CKPT_MAX"); e && *e) swa_ckpt_max = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("GLIMMER_SWA_CKPT_DEBUG"); e && *e) swa_ckpt_debug = (std::atoi(e) != 0);
         // Match T=1 and T=16 Global KV split count (32) on <= 32K contexts for tighter greedy parity.
         kv_splits_t1 = (max_ctx <= 32768) ? 32 : 64;
         if (const char* e = std::getenv("GLIMMER_KV_SPLITS_T1"); e && *e) {
@@ -1993,6 +2122,11 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
+        if (swa_ckpt_usable()) {
+            std::fprintf(stderr, "[glimmer] sliding-window checkpoints: every %d tokens and at each prompt end, "
+                                 "up to %d in RAM (%.0f MiB each)\n", swa_ckpt_every, swa_ckpt_max,
+                         static_cast<double>(swa_ckpt_bytes(target_sw_win)) / (1024.0 * 1024.0));
+        }
     }
 
     void destroy_captured_graphs() {
@@ -5424,10 +5558,25 @@ std::vector<int32_t> GlimmerEngine::generate(
         while (cached < lim && impl_->cached_prompt[static_cast<size_t>(cached)] == prompt_ids[static_cast<size_t>(cached)]) {
             ++cached;
         }
+        // Checkpoints past the common prefix belong to the continuation this request replaces.
+        impl_->drop_swa_ckpts_after(cached);
         if (cached > 0 && impl_->target_swa_ring_cap > 0 && impl_->target_swa_oldest > 0) {
             const int64_t earliest_target = std::max<int64_t>(
                 0, static_cast<int64_t>(cached) + 1 - impl_->target_sw_win);
-            if (earliest_target < impl_->target_swa_oldest) cached = 0;
+            if (earliest_target < impl_->target_swa_oldest) {
+                // The ring no longer holds the window before the divergence.  The global layers still
+                // hold every position, so a checkpoint of the ring is all that is missing.
+                const int matched = cached;
+                cached = impl_->restore_swa_ckpt(matched);
+                if (cached > 0) {
+                    std::fprintf(stderr, "[glimmer] prefix cache: %d tokens match, outside the sliding-window ring; "
+                                         "resumed at %d from a checkpoint (%d to read)\n",
+                                 matched, cached, n_prompt - cached);
+                } else if (impl_->swa_ckpt_usable()) {
+                    std::fprintf(stderr, "[glimmer] prefix cache: %d tokens match, outside the sliding-window ring "
+                                         "and before any checkpoint; reading all %d\n", matched, n_prompt);
+                }
+            }
         }
         // No draft-KV check here: the prefill loop below re-ingests draft taps for every chunk
         // past tap_start_pos (n_prompt - draft_sw_win), at the chunk's absolute position, so the
@@ -5435,6 +5584,8 @@ std::vector<int32_t> GlimmerEngine::generate(
         // generation evicted.  Zeroing `cached` on the old draft check destroyed the whole prefix
         // cache after any generation longer than the ring's slack (ring_cap - draft_sw_win -
         // block_size = 2080 - 2048 - 16 = 16 tokens): every follow-up re-read the whole prompt.
+    } else {
+        impl_->swa_ckpts.clear();   // no reuse: this request starts another lineage
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
@@ -5458,6 +5609,15 @@ std::vector<int32_t> GlimmerEngine::generate(
     const int tap_start_pos = (use_dflash && impl_->draft_sw_win > 0)
         ? std::max(0, start_pos + n_prompt - impl_->draft_sw_win)
         : 0;
+
+    // A read cancelled between chunks leaves a consistent context ending at the last finished chunk.
+    // Keep it: the same prompt sent again resumes there instead of starting over.
+    auto keep_partial_read = [&](int done) {
+        if (pos0_override >= 0 || impl_->paged_batch_active || done <= 0) return;
+        if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+        impl_->cached_prompt.assign(prompt_ids.begin(), prompt_ids.begin() + done);
+        inv_guard.disarm();
+    };
 
     const int chunk_cap = impl_->solo_prefill_chunk_cap();
     for (int off = (pos0_override >= 0 ? 0 : cached); off < n_prompt; off += chunk_cap) {
@@ -5486,6 +5646,10 @@ std::vector<int32_t> GlimmerEngine::generate(
         prof_pp_target_s += (tp1 - tp0);
         prof_pp_taps_s += (tp2 - tp1);
         pos += chunk;
+        if (!is_last && pos0_override < 0 && impl_->swa_ckpt_every > 0 &&
+            (pos / impl_->swa_ckpt_every) != ((pos - chunk) / impl_->swa_ckpt_every)) {
+            impl_->save_swa_ckpt(pos);
+        }
 #ifdef _WIN32
         if (!is_last || on_prefill) {
             const int td = impl_->model.num_gpus - 1;
@@ -5500,6 +5664,7 @@ std::vector<int32_t> GlimmerEngine::generate(
                 if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
                     stats.pp_s = now_sec() - t_setup_done;
                     stats.wall_s = now_sec() - t_start;
+                    keep_partial_read(off + chunk);
                     return {};
                 }
             }
@@ -5517,12 +5682,15 @@ std::vector<int32_t> GlimmerEngine::generate(
             if (!on_prefill(off + chunk, n_prompt, elapsed_ms)) {
                 stats.pp_s = now_sec() - t_setup_done;
                 stats.wall_s = now_sec() - t_start;
+                keep_partial_read(off + chunk);
                 return {};
             }
         }
 #endif
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+    // One token before the prompt's end: a follow-up, and the same prompt sent again, both resume here.
+    if (pos0_override < 0) impl_->save_swa_ckpt(n_prompt - 1);
 
     std::vector<int32_t> pen_hist;
     if (pen_on) {
