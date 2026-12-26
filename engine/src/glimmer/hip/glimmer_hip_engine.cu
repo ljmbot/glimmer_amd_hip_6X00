@@ -818,14 +818,60 @@ struct GlimmerEngine::Impl {
     const bool gemm_attn_debug = (gemm_attn_debug_level != 0);
     const bool gemm_attn_verify = (gemm_attn_debug_level >= 2);
     std::vector<float> gemm_verify_a, gemm_verify_b;
-    double gemm_verify_max_diff[2] = {0.0, 0.0};   // [0] global, [1] sliding-window
-    double gemm_verify_max_ref[2] = {0.0, 0.0};
-    double gemm_verify_sq_diff[2] = {0.0, 0.0};
-    double gemm_verify_sq_ref[2] = {0.0, 0.0};
+    double gemm_verify_max_diff[3] = {0.0, 0.0, 0.0};   // [0] global prefill, [1] sliding-window prefill, [2] decode
+    double gemm_verify_max_ref[3] = {0.0, 0.0, 0.0};
+    double gemm_verify_sq_diff[3] = {0.0, 0.0, 0.0};
+    double gemm_verify_sq_ref[3] = {0.0, 0.0, 0.0};
+    // Decode widths (< kGemmAttnMinT rows) take the matrix-multiply path on the global layers once the
+    // context reaches this many tokens; the two paths cost the same near 16k and the split kernels win
+    // below that. 0 turns it off.
+    const int gemm_dec_min_ctx = (std::getenv("GLIMMER_GEMM_DEC_MIN_CTX") != nullptr)
+                                     ? std::max(0, std::atoi(std::getenv("GLIMMER_GEMM_DEC_MIN_CTX"))) : 24576;
+    static constexpr int kGemmDecSlice = 1024;      // keys per slice of the batched value product
+    static constexpr int kGemmDecMaxTile = 65536;   // keys per score tile
     static constexpr int kGemmAttnMinT = 96;
     int solo_pos0 = 0;                // host mirror of d_pos for the solo forward in flight
-    double gemm_attn_ms[2] = {0.0, 0.0};   // debug: [0] global, [1] sliding-window attention wall time
-    long long gemm_attn_calls[2] = {0, 0};
+    double gemm_attn_ms[3] = {0.0, 0.0, 0.0};   // debug wall time, same buckets as gemm_verify_*
+    long long gemm_attn_calls[3] = {0, 0, 0};
+
+    void report_gemm_attn_debug() {
+        if (!gemm_attn_debug) return;
+        if (gemm_attn_calls[0] + gemm_attn_calls[1] + gemm_attn_calls[2] > 0) {
+            std::fprintf(stderr,
+                         "[glimmer] gemm-attn: global %.1f ms over %lld layer-chunks, sliding-window %.1f ms over "
+                         "%lld layer-chunks, decode %.1f ms over %lld layer-rounds\n",
+                         gemm_attn_ms[0], gemm_attn_calls[0], gemm_attn_ms[1], gemm_attn_calls[1],
+                         gemm_attn_ms[2], gemm_attn_calls[2]);
+        }
+        static const char* const kNames[3] = {"global", "sliding-window", "decode"};
+        for (int k = 0; k < 3; ++k) {
+            if (gemm_attn_verify && gemm_verify_sq_ref[k] > 0.0) {
+                std::fprintf(stderr,
+                             "[glimmer] gemm-attn verify (%s): max |diff| %.3g, max |tiled| %.3g, rms diff / rms tiled %.3g\n",
+                             kNames[k], gemm_verify_max_diff[k], gemm_verify_max_ref[k],
+                             std::sqrt(gemm_verify_sq_diff[k] / gemm_verify_sq_ref[k]));
+            }
+            gemm_attn_ms[k] = 0.0;
+            gemm_attn_calls[k] = 0;
+            gemm_verify_max_diff[k] = gemm_verify_max_ref[k] = 0.0;
+            gemm_verify_sq_diff[k] = gemm_verify_sq_ref[k] = 0.0;
+        }
+    }
+
+    // True when a solo forward of T rows starting at pos0 takes the matrix-multiply decode attention
+    // (such a forward must not run from a captured graph: the multiply sizes follow the context).
+    bool gemm_decode_applies(int T, int pos0) const noexcept {
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+        const auto& cfg = model.cfg;
+        return gemm_attn_mode != 0 && gemm_dec_min_ctx > 0 && T >= 1 && T < kGemmAttnMinT &&
+               pos0 + T >= gemm_dec_min_ctx && model.num_gpus == 1 && !paged_batch_active &&
+               ws[0].rb_handle != nullptr && global_kv_mode == KvMode::Q8_0 &&
+               cfg.n_head == 32 && cfg.n_kv == 2 && cfg.head_dim == 128;
+#else
+        (void)T; (void)pos0;
+        return false;
+#endif
+    }
     const bool enable_sm61_dp4a = (std::getenv("GLIMMER_SM61_DP4A") != nullptr &&
                                    std::atoi(std::getenv("GLIMMER_SM61_DP4A")) != 0);
     bool allow_sm61_dp4a(const DeviceWorkspace& w) const {
@@ -3145,7 +3191,7 @@ struct GlimmerEngine::Impl {
                     (static_cast<size_t>(n_keys) * static_cast<size_t>(D / 4) + 255u) / 256u);
                 if (lkv == KvMode::Q8_0) {
                     kernels::k_gemm_attn_deq_q8<<<n_deq, 256, 0, w.stream>>>(
-                        w.cache_k8[l], w.cache_v8[l], kt, vt, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
+                        w.cache_k8[l], w.cache_v8[l], kt, vt, key0, n_keys, n_keys, kvh, cfg.n_kv, D, kv_cap);
                 } else {
                     kernels::k_gemm_attn_deq_f16<<<n_deq, 256, 0, w.stream>>>(
                         w.cache_k[l], w.cache_v[l], kt, vt, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
@@ -3174,6 +3220,112 @@ struct GlimmerEngine::Impl {
                 std::chrono::steady_clock::now() - dbg_t0).count();
             gemm_attn_ms[is_swa ? 1 : 0] += ms;
             gemm_attn_calls[is_swa ? 1 : 0] += 1;
+        }
+        return true;
+    }
+
+    // Decode-width variant for the global layers at long context. With few query columns both SGEMMs
+    // run fastest on key-major scores St[R x n_keys] (one row of R scores per key), so the scores are
+    // Qp^T * Kt, the online softmax runs on that layout, and the value mix is a strided-batched SGEMM
+    // over kGemmDecSlice-key slices (one SGEMM with a long inner dimension and few columns runs far
+    // below the card's rate) whose partial products are then summed. Exact FP32 attention: only the
+    // order of the floating-point sums differs from the split kernels.
+    bool run_gemm_decode_attention(DeviceWorkspace& w, int l, int T, float attn_scale) {
+        const auto& cfg = model.cfg;
+        const int D = cfg.head_dim;
+        const int group = cfg.n_head / cfg.n_kv;
+        const int R = T * group;
+        const size_t dr = static_cast<size_t>(D) * static_cast<size_t>(R);
+        const size_t state_floats = 2u * dr + 2u * static_cast<size_t>(R);
+        if (w.attn_tail == nullptr || state_floats > w.attn_tail_floats) return false;
+
+        // Largest tile (a multiple of the slice) whose score matrix fits Arena B, whose K panel fits the
+        // tile pool, and whose V panel, partial products and softmax partials fit the Arena A tail.
+        int tile = kGemmDecMaxTile;
+        for (; tile >= kGemmDecSlice; tile >>= 1) {
+            const size_t t = static_cast<size_t>(tile);
+            const size_t tail_need = state_floats + (t / kGemmDecSlice) * dr +
+                                     (t / kernels::kGemmKmKeys) * static_cast<size_t>(R) +
+                                     t * static_cast<size_t>(D);
+            if (t * static_cast<size_t>(R) <= w.arena_b_floats &&
+                t * static_cast<size_t>(D) * sizeof(float) <= w.tile_deq_pool_bytes &&
+                tail_need <= w.attn_tail_floats) {
+                break;
+            }
+        }
+        if (tile < kGemmDecSlice) return false;
+
+        float* qp = w.attn_tail;
+        float* o = qp + dr;
+        float* m = o + dr;
+        float* lsum = m + R;
+        float* part = lsum + R;
+        float* red = part + static_cast<size_t>(tile / kGemmDecSlice) * dr;    // softmax partial max / sum
+        float* vt = red + static_cast<size_t>(tile / kernels::kGemmKmKeys) * static_cast<size_t>(R);
+        float* kt = reinterpret_cast<float*>(w.tile_deq_buf);
+        float* st = w.branch;
+
+        const int pos0 = solo_pos0;
+        const int n_ctx = pos0 + T;
+        const float one = 1.0f, zero = 0.0f;
+        const unsigned n_pack = static_cast<unsigned>((dr + 255u) / 256u);
+        const unsigned col_bd = (R < 256) ? static_cast<unsigned>(((R + 31) / 32) * 32) : 256u;
+        const unsigned col_groups = (static_cast<unsigned>(R) + col_bd - 1u) / col_bd;
+        const unsigned col_blocks = (static_cast<unsigned>(R) + 63u) / 64u;
+
+        std::chrono::steady_clock::time_point dbg_t0;
+        if (gemm_attn_debug) {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            dbg_t0 = std::chrono::steady_clock::now();
+        }
+        for (int kvh = 0; kvh < cfg.n_kv; ++kvh) {
+            kernels::k_gemm_attn_pack_q<<<n_pack, 256, 0, w.stream>>>(
+                w.q, qp, o, m, lsum, R, cfg.n_head, group, kvh, D, attn_scale);
+            for (int key0 = 0; key0 < n_ctx; key0 += tile) {
+                const int n_keys = std::min(tile, n_ctx - key0);
+                // The value product runs over whole slices: rows [n_keys, n_fill) of the V panel and of
+                // the probabilities are zero, so the padding adds nothing.
+                const int n_slices = (n_keys + kGemmDecSlice - 1) / kGemmDecSlice;
+                const int n_fill = n_slices * kGemmDecSlice;
+                const unsigned n_deq = static_cast<unsigned>(
+                    (static_cast<size_t>(n_fill) * static_cast<size_t>(D / 4) + 255u) / 256u);
+                kernels::k_gemm_attn_deq_q8<<<n_deq, 256, 0, w.stream>>>(
+                    w.cache_k8[l], w.cache_v8[l], kt, vt, key0, n_keys, n_fill, kvh, cfg.n_kv, D, 0);
+                rocblas_status st_rb = rocblas_sgemm(
+                    w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
+                    R, n_keys, D, &one, qp, D, kt, D, &zero, st, R);
+                if (st_rb != rocblas_status_success) {
+                    throw CudaError("rocblas_sgemm decode attention scores failed status=" + std::to_string(int(st_rb)));
+                }
+                const int n_blocks = (n_fill + kernels::kGemmKmKeys - 1) / kernels::kGemmKmKeys;
+                const dim3 km_grid(static_cast<unsigned>(n_blocks), col_groups);
+                kernels::k_gemm_attn_km_max<<<km_grid, col_bd, 0, w.stream>>>(
+                    st, red, pos0, key0, n_keys, R, group);
+                kernels::k_gemm_attn_km_update<<<col_blocks, 64, 0, w.stream>>>(
+                    red, o, m, lsum, n_blocks, R, D);
+                kernels::k_gemm_attn_km_exp<<<km_grid, col_bd, 0, w.stream>>>(
+                    st, m, red, pos0, key0, n_keys, n_fill, R, group);
+                st_rb = rocblas_sgemm_strided_batched(
+                    w.rb_handle, rocblas_operation_none, rocblas_operation_transpose,
+                    D, R, kGemmDecSlice, &one,
+                    vt, D, static_cast<rocblas_stride>(kGemmDecSlice) * D,
+                    st, R, static_cast<rocblas_stride>(kGemmDecSlice) * R,
+                    &zero, part, D, static_cast<rocblas_stride>(dr), n_slices);
+                if (st_rb != rocblas_status_success) {
+                    throw CudaError("rocblas_sgemm_strided_batched decode attention values failed status=" +
+                                    std::to_string(int(st_rb)));
+                }
+                kernels::k_gemm_attn_km_post<<<n_pack, 256, 0, w.stream>>>(
+                    part, red, o, lsum, static_cast<int>(dr), n_slices, n_blocks, R);
+            }
+            kernels::k_gemm_attn_finish<<<n_pack, 256, 0, w.stream>>>(
+                o, lsum, w.attn_out, R, cfg.n_head, group, kvh, D);
+        }
+        if (gemm_attn_debug) {
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(w.stream));
+            gemm_attn_ms[2] += std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - dbg_t0).count();
+            gemm_attn_calls[2] += 1;
         }
         return true;
     }
@@ -3245,10 +3397,18 @@ struct GlimmerEngine::Impl {
         const dim3 g1(static_cast<unsigned>(cfg.n_kv), static_cast<unsigned>((T + 1) / 2), static_cast<unsigned>(splits));
 
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
-        // 2r. RDNA2 rocBLAS FP32 matrix-multiply prefill attention (exact; T >= kGemmAttnMinT).
+        // 2r. RDNA2 rocBLAS FP32 matrix-multiply attention (exact): prefill chunks of >= kGemmAttnMinT rows
+        // on every layer, decode widths on the global layers once the context is long.
         bool gemm_verify_pending = false;
-        if (T >= kGemmAttnMinT && gqa16_std &&
-            run_gemm_prefill_attention(w, l, T, sw_win, kv_cap, lkv, attn_scale)) {
+        bool gemm_done = false;
+        int gemm_bucket = (sw_win > 0) ? 1 : 0;
+        if (T >= kGemmAttnMinT) {
+            gemm_done = gqa16_std && run_gemm_prefill_attention(w, l, T, sw_win, kv_cap, lkv, attn_scale);
+        } else if (sw_win == 0 && lkv == KvMode::Q8_0 && w.dev == 0 && gemm_decode_applies(T, solo_pos0)) {
+            gemm_done = run_gemm_decode_attention(w, l, T, attn_scale);
+            gemm_bucket = 2;
+        }
+        if (gemm_done) {
             if (!gemm_attn_verify) return;
             const size_t n = static_cast<size_t>(T) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim);
             gemm_verify_a.resize(n);
@@ -3258,7 +3418,7 @@ struct GlimmerEngine::Impl {
             gemm_verify_pending = true;
         }
         struct GemmVerifyAtExit {
-            GlimmerEngine::Impl& self; DeviceWorkspace& w; bool on; bool swa; size_t n;
+            GlimmerEngine::Impl& self; DeviceWorkspace& w; bool on; int bucket; size_t n;
             ~GemmVerifyAtExit() {
                 if (!on) return;
                 self.gemm_verify_b.resize(n);
@@ -3267,7 +3427,7 @@ struct GlimmerEngine::Impl {
                     cudaStreamSynchronize(w.stream) != cudaSuccess) {
                     return;
                 }
-                const int k = swa ? 1 : 0;
+                const int k = bucket;
                 for (size_t i = 0; i < n; ++i) {
                     const double a = self.gemm_verify_a[i], b = self.gemm_verify_b[i], d = std::fabs(a - b);
                     if (d > self.gemm_verify_max_diff[k]) self.gemm_verify_max_diff[k] = d;
@@ -3276,7 +3436,7 @@ struct GlimmerEngine::Impl {
                     self.gemm_verify_sq_ref[k] += b * b;
                 }
             }
-        } gemm_verify_at_exit{*this, w, gemm_verify_pending, sw_win > 0,
+        } gemm_verify_at_exit{*this, w, gemm_verify_pending, gemm_bucket,
                               static_cast<size_t>(T) * static_cast<size_t>(cfg.n_head) * static_cast<size_t>(cfg.head_dim)};
 #endif
 
@@ -3821,7 +3981,8 @@ struct GlimmerEngine::Impl {
 
         // Per-width CUDA Graphs for W in {1, 2, 4, 8, 16, 32, 64} (single GPU, no CPU FFN split, not profiling).
         const int gidx = width_to_graph_idx(T);
-        if (!prof_ops_active && !has_cpu_ffn && model.num_gpus == 1 && gidx >= 0) {
+        if (!prof_ops_active && !has_cpu_ffn && model.num_gpus == 1 && gidx >= 0 &&
+            !gemm_decode_applies(T, pos0)) {
             const bool is_greedy_mode =
                 (T == 1 && logit_mode == LogitMode::LastGreedyArgmax) ||
                 (T > 1  && logit_mode == LogitMode::AllGreedyArgmax);
@@ -5859,26 +6020,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
 #endif
     }
-    if (impl_->gemm_attn_debug && (impl_->gemm_attn_calls[0] + impl_->gemm_attn_calls[1]) > 0) {
-        std::fprintf(stderr,
-                     "[glimmer] gemm-attn: global %.1f ms over %lld layer-chunks, sliding-window %.1f ms over %lld layer-chunks\n",
-                     impl_->gemm_attn_ms[0], impl_->gemm_attn_calls[0],
-                     impl_->gemm_attn_ms[1], impl_->gemm_attn_calls[1]);
-        impl_->gemm_attn_ms[0] = impl_->gemm_attn_ms[1] = 0.0;
-        impl_->gemm_attn_calls[0] = impl_->gemm_attn_calls[1] = 0;
-        if (impl_->gemm_attn_verify) {
-            for (int k = 0; k < 2; ++k) {
-                std::fprintf(stderr,
-                             "[glimmer] gemm-attn verify (%s): max |diff| %.3g, max |tiled| %.3g, rms diff / rms tiled %.3g\n",
-                             k == 0 ? "global" : "sliding-window",
-                             impl_->gemm_verify_max_diff[k], impl_->gemm_verify_max_ref[k],
-                             impl_->gemm_verify_sq_ref[k] > 0.0
-                                 ? std::sqrt(impl_->gemm_verify_sq_diff[k] / impl_->gemm_verify_sq_ref[k]) : 0.0);
-                impl_->gemm_verify_max_diff[k] = impl_->gemm_verify_max_ref[k] = 0.0;
-                impl_->gemm_verify_sq_diff[k] = impl_->gemm_verify_sq_ref[k] = 0.0;
-            }
-        }
-    }
+    impl_->report_gemm_attn_debug();
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
     // One token before the prompt's end: a follow-up, and the same prompt sent again, both resume here.
     if (pos0_override < 0) impl_->save_swa_ckpt(n_prompt - 1);
@@ -6318,6 +6460,7 @@ std::vector<int32_t> GlimmerEngine::generate(
         }
     }
 
+    impl_->report_gemm_attn_debug();
     if (pos0_override < 0 && !impl_->paged_batch_active) {
         impl_->cached_prompt = prompt_ids;
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);

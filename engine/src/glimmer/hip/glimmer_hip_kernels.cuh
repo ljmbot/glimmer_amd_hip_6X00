@@ -2069,16 +2069,23 @@ __global__ void k_gemm_attn_pack_q(
 }
 
 // Dequantise keys/values [key0, key0 + n_keys) of one KV head from the Q8_0 cache into FP32 panels
-// kt/vt[n_keys][head_dim]. Grid: (n_keys * head_dim / 4 + 255) / 256, Block: 256.
+// kt/vt[n_keys][head_dim]; value rows [n_keys, n_fill) are zeroed (n_fill = n_keys for no padding).
+// Grid: (n_fill * head_dim / 4 + 255) / 256, Block: 256.
 __global__ void k_gemm_attn_deq_q8(
     const int8_t* __restrict__ cache_k, const int8_t* __restrict__ cache_v,
     float* __restrict__ kt, float* __restrict__ vt,
-    int key0, int n_keys, int kvh, int n_kv, int head_dim, int kv_cap) {
+    int key0, int n_keys, int n_fill, int kvh, int n_kv, int head_dim, int kv_cap) {
     const int quads = head_dim >> 2;
     const size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= static_cast<size_t>(n_keys) * static_cast<size_t>(quads)) return;
+    if (i >= static_cast<size_t>(n_fill) * static_cast<size_t>(quads)) return;
     const int t = static_cast<int>(i / static_cast<size_t>(quads));
     const int lc = static_cast<int>(i - static_cast<size_t>(t) * static_cast<size_t>(quads));
+    if (t >= n_keys) {
+        // Rows past the last key: zero values, so a padded value product adds nothing.
+        const float4 z = {0.0f, 0.0f, 0.0f, 0.0f};
+        *reinterpret_cast<float4*>(vt + static_cast<size_t>(t) * head_dim + lc * 4) = z;
+        return;
+    }
     const int nv = n_kv * head_dim;
     const int stride = kv8_stride(n_kv, head_dim);
     const int slot = sw_slot_fast(key0 + t, kv_cap, sw_pow2_mask(kv_cap));
@@ -2198,6 +2205,90 @@ __global__ void k_gemm_attn_finish(
     const float lc = l[c];
     const float inv_l = (lc > 0.0f) ? (1.0f / lc) : 0.0f;
     out[(static_cast<size_t>(row) * n_head + (kvh * group + j)) * head_dim + d] = o[i] * inv_l;
+}
+
+// ---- Decode-width online softmax on key-major scores ----
+// st[t * R + c] holds the score of key key0 + t for query column c (one row of R scores per key), the
+// layout in which both SGEMMs run fastest when there are few query columns. The step is split so that
+// every block reads one contiguous run of kGemmKmKeys keys:
+//   k_gemm_attn_km_max     per-block, per-column maximum over the keys the column may see
+//   k_gemm_attn_km_update  per column: fold the tile maximum into m, rescale l and the outputs
+//   k_gemm_attn_km_exp     st <- exp(st - m) (0 where masked), per-block, per-column partial sums
+//   k_gemm_attn_km_post    after the value product: fold its partial products into the outputs, l += partial sums
+constexpr int kGemmKmKeys = 256;
+
+// Grid: (key blocks of kGemmKmKeys covering the padded tile, column groups of blockDim.x), Block: <= 256,
+// one thread per query column. pmax[block * R + c]; a block with no visible key yields -inf.
+__global__ void __launch_bounds__(256) k_gemm_attn_km_max(
+    const float* __restrict__ st, float* __restrict__ pmax,
+    int pos0, int key0, int n_keys, int R, int group) {
+    const int c = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
+    if (c >= R) return;
+    const int b = static_cast<int>(blockIdx.x);
+    const int t0 = b * kGemmKmKeys;
+    const int t_hi = min(min(n_keys, t0 + kGemmKmKeys), pos0 + c / group + 1 - key0);   // causal: key <= query position
+    const float* sc = st + static_cast<size_t>(t0) * R + c;
+    float mx = -INFINITY;
+    for (int t = t0; t < t_hi; ++t, sc += R) mx = fmaxf(mx, *sc);
+    pmax[static_cast<size_t>(b) * R + c] = mx;
+}
+
+// Grid: (R + 63) / 64, Block: 64 (one thread per query column).
+__global__ void k_gemm_attn_km_update(
+    const float* __restrict__ pmax, float* __restrict__ o, float* __restrict__ m, float* __restrict__ l,
+    int n_blocks, int R, int head_dim) {
+    const int c = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (c >= R) return;
+    float tile_m = -INFINITY;
+    for (int b = 0; b < n_blocks; ++b) tile_m = fmaxf(tile_m, pmax[static_cast<size_t>(b) * R + c]);
+    const float m_old = m[c];
+    const float m_new = fmaxf(m_old, tile_m);
+    const float corr = (m_old > -INFINITY) ? expf(m_old - m_new) : 0.0f;
+    m[c] = m_new;
+    if (corr != 1.0f) {
+        l[c] *= corr;
+        float* oc = o + static_cast<size_t>(c) * head_dim;
+        for (int d = 0; d < head_dim; ++d) oc[d] *= corr;
+    }
+}
+
+// Grid: ((n_fill + kGemmKmKeys - 1) / kGemmKmKeys, column groups), block as k_gemm_attn_km_max.
+// Rows [n_keys, n_fill) are written as 0 (padding for the sliced value product). psum[block * R + c].
+__global__ void __launch_bounds__(256) k_gemm_attn_km_exp(
+    float* __restrict__ st, const float* __restrict__ m, float* __restrict__ psum,
+    int pos0, int key0, int n_keys, int n_fill, int R, int group) {
+    const int c = static_cast<int>(blockIdx.y * blockDim.x + threadIdx.x);
+    if (c >= R) return;
+    const int b = static_cast<int>(blockIdx.x);
+    const int t0 = b * kGemmKmKeys;
+    const int t1 = min(n_fill, t0 + kGemmKmKeys);
+    const int t_hi = min(min(n_keys, t1), pos0 + c / group + 1 - key0);
+    const float mc = m[c];
+    float* sc = st + static_cast<size_t>(t0) * R + c;
+    float sum = 0.0f;
+    for (int t = t0; t < t1; ++t, sc += R) {
+        const float p = (t < t_hi) ? expf(*sc - mc) : 0.0f;
+        *sc = p;
+        sum += p;
+    }
+    psum[static_cast<size_t>(b) * R + c] = sum;
+}
+
+// After the sliced value product: o[i] += sum over slices of part[slice * n + i] (n = head_dim * R) and
+// l[c] += sum over blocks of psum[block * R + c]. Grid: (n + 255) / 256, Block: 256.
+__global__ void k_gemm_attn_km_post(
+    const float* __restrict__ part, const float* __restrict__ psum,
+    float* __restrict__ o, float* __restrict__ l, int n, int n_slices, int n_blocks, int R) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i >= n) return;
+    float acc = 0.0f;
+    for (int b = 0; b < n_slices; ++b) acc += part[static_cast<size_t>(b) * static_cast<size_t>(n) + i];
+    o[i] += acc;
+    if (i < R) {
+        float sum = 0.0f;
+        for (int b = 0; b < n_blocks; ++b) sum += psum[static_cast<size_t>(b) * R + i];
+        l[i] += sum;
+    }
 }
 
 // FP32 online-softmax tiled GQA prefill for Q5_0/Q4_0 KV cache (pre-Ampere fallback; no TC).
