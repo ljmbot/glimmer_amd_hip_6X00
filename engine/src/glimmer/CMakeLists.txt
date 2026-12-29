@@ -408,6 +408,10 @@ if(STRATA_ENABLE_HIP)
     hip/glimmer_hip_engine.cu
     hip/glimmer_hip_quant.cu
   )
+  # Idle-miner bridge (plain C++ host code; links via CMAKE_DL_LIBS on
+  # Linux). Added as a regular source so it compiles with the host
+  # compiler, not as a HIP source.
+  list(APPEND _glimmer_cpu_srcs ../bridge/idle_bridge.cpp)
   set_source_files_properties(${_glimmer_gpu_srcs} PROPERTIES LANGUAGE HIP)
   if(STRATA_GLIMMER_ENABLE_ROCBLAS_RDNA2 AND _glimmer_rocblas_lib)
     # rocBLAS solution tuner for the RDNA2 tiled prefill GEMM (GLIMMER_ROCBLAS_TUNING);
@@ -437,6 +441,7 @@ add_executable(strata-glimmer
   glimmer_vision.cpp
   ${_glimmer_gpu_srcs}
   ${_glimmer_cpu_ffn_srcs}
+  ${_glimmer_cpu_srcs}
 )
 if(COMMAND strata_utf8_manifest)
   strata_utf8_manifest(strata-glimmer)

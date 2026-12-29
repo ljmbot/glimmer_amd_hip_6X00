@@ -754,6 +754,22 @@ struct GlimmerEngine::Impl {
     static constexpr int kGraphWidthCount = 7;  // W in {1, 2, 4, 8, 16, 32, 64}
     static constexpr int kBatchBucketCount = 7; // B in {1, 2, 4, 8, 16, 32, 64}
 
+    // Idle-miner loan: evict a set of non-repacked weights to free VRAM
+    // for the miner, restore them from the GGUF on return. Only valid
+    // when the engine runs on a single GPU with weight slabs disabled
+    // (GLIMMER_WEIGHT_SLABS=0) so every tensor owns its own allocation.
+    // The loan is a true free: the library reuses the VRAM via its own
+    // OpenCL/HIP allocations, not a loaned pointer.
+    struct LoanedTensor {
+        GpuMatrix* mat = nullptr;
+        std::string tensor_name;
+        int device = 0;
+        size_t bytes = 0;
+        void* old_ptr = nullptr;  // allocation freed on eviction, kept for accounting
+    };
+    std::vector<LoanedTensor> loaned_;
+    bool loan_active_ = false;
+
     GlimmerEngineOptions options;
     GlimmerModelData model;
     EngineRuntimeInfo rt_info;
@@ -2570,6 +2586,163 @@ struct GlimmerEngine::Impl {
         }
         return freed;
     }
+
+    // ---- Idle-miner weight-eviction loan -----------------------------------
+    // Evict non-repacked, individually-allocated weights so the miner
+    // can reuse their VRAM. Requires num_gpus == 1 and weight slabs
+    // disabled (GLIMMER_WEIGHT_SLABS=0); with slabs on, tensors are
+    // non-owning views into shared allocations and cannot be freed
+    // individually. The evicted tensors are re-uploaded from the GGUF
+    // by restore_idle_loan(). The library never sees a pointer into
+    // engine memory: this is a true free, and the miner allocates its
+    // own buffers from the freed VRAM.
+    bool evict_weights_for_loan(size_t need_bytes, size_t* freed_out, std::string* err) {
+        if (loan_active_) { if (err) *err = "idle loan already active"; return false; }
+        if (model.num_gpus != 1) { if (err) *err = "idle loan requires --gpus 1"; return false; }
+        if (!weight_slabs.empty()) {
+            if (err) *err = "idle loan requires GLIMMER_WEIGHT_SLABS=0 (slab views cannot be freed individually)";
+            return false;
+        }
+        if (target_gguf_path.empty()) { if (err) *err = "no GGUF path for re-upload"; return false; }
+        // Candidates: attention/head tensors first (smaller, read every
+        // step but cheap to re-upload), FFN last. Never a repacked
+        // tensor, never a view into a shared allocation (wk/wv into
+        // wkv, output_weight_draft alias), never a tensor with a
+        // repack shadow or NVFP4 prepack.
+        struct Cand { GpuMatrix* mat; std::string name; int prio; };
+        std::vector<Cand> cands;
+        auto add = [&](GpuMatrix* m, const std::string& name, int prio) {
+            if (!m || !m->d_ptr || !m->owns_mem) return;
+            if (m->device != 0 || m->bytes == 0) return;
+            // Repacked tensors: m->qtype/m->bytes are the repacked
+            // layout, not the GGUF payload, so they cannot be
+            // restored by a plain GGUF re-upload. Excluded via the
+            // registry (the reliable signal), not the qtype test.
+            for (const auto& e : repacked_entries) if (e.mat == m) return;
+            if (m->d_nvfp4_fp4 || m->d_nvfp4_sf || m->d_repack) return;
+            cands.push_back(Cand{m, name, prio});
+        };
+        for (size_t l = 0; l < model.layers.size(); ++l) {
+            auto& lw = model.layers[l];
+            const std::string p = "blk." + std::to_string(l) + ".";
+            add(&lw.wq, p + "attn_q.weight", 0);
+            add(&lw.wk, p + "attn_k.weight", 0);
+            add(&lw.wv, p + "attn_v.weight", 0);
+            add(&lw.wgate, p + "attn_gate.weight", 0);
+            add(&lw.wo, p + "attn_output.weight", 0);
+            add(&lw.wffn_gate, p + "ffn_gate.weight", 1);
+            add(&lw.wffn_up, p + "ffn_up.weight", 1);
+            add(&lw.wffn_down, p + "ffn_down.weight", 1);
+        }
+        add(&model.output_weight, "output.weight", 0);
+        // Note: output_weight_draft may alias output_weight (when
+        // draft_device == tail_dev); restoring output_weight must
+        // re-point the alias, which restore_idle_loan handles.
+        std::stable_sort(cands.begin(), cands.end(),
+                         [](const Cand& a, const Cand& b) { return a.prio < b.prio; });
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        if (ws[0].copy_out_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_out_stream));
+        if (ws[0].copy_in_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_in_stream));
+        size_t freed = 0;
+        try {
+            for (const auto& c : cands) {
+                if (freed >= need_bytes) break;
+                LoanedTensor lt;
+                lt.mat = c.mat;
+                lt.tensor_name = c.name;
+                lt.device = 0;
+                lt.bytes = c.mat->bytes;
+                lt.old_ptr = c.mat->d_ptr;
+                // True free via replace_gpu_alloc (frees old_ptr, keeps
+                // vram_bytes accounting). The tensor is re-uploaded on
+                // restore from the GGUF.
+                model.replace_gpu_alloc(0, lt.old_ptr, nullptr, lt.bytes, 0u);
+                c.mat->d_ptr = nullptr;
+                loaned_.push_back(lt);
+                freed += lt.bytes;
+            }
+        } catch (...) {
+            // Roll back: re-upload what was already evicted so the
+            // engine is never left with dangling weights.
+            restore_idle_loan();
+            if (err) *err = "idle loan eviction failed; rolled back";
+            return false;
+        }
+        if (freed == 0) { if (err) *err = "no evictable tensors"; return false; }
+        destroy_captured_graphs();
+        update_rdna2_rocblas_min_t();
+        rt_info.vram_bytes[0] = model.vram_bytes[0] + ws[0].alloc_bytes;
+        loan_active_ = true;
+        if (freed_out) *freed_out = freed;
+        std::fprintf(stderr, "[glimmer] idle loan: evicted %zu tensors, freed %.1f MiB\n",
+                     loaned_.size(), static_cast<double>(freed) / (1024.0 * 1024.0));
+        return true;
+    }
+
+    // Re-upload every evicted tensor from the GGUF. Returns false if
+    // any tensor could not be restored (the caller must not run
+    // compute in that case).
+    bool restore_idle_loan(std::string* err = nullptr) {
+        if (!loan_active_ || loaned_.empty()) { loan_active_ = false; return true; }
+        GLIMMER_CUDA_CHECK(cudaSetDevice(0));
+        GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
+        if (ws[0].copy_out_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_out_stream));
+        if (ws[0].copy_in_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_in_stream));
+        bool ok = true;
+        try {
+            auto gm = GgufReader::open(target_gguf_path);
+            std::vector<uint8_t> raw;
+            for (auto& lt : loaned_) {
+                size_t shard_idx = 0;
+                const GgufTensorInfo* ti = gm.find_tensor(lt.tensor_name, &shard_idx);
+                if (!ti) {
+                    std::fprintf(stderr, "[glimmer] idle loan: tensor %s not found in GGUF\n", lt.tensor_name.c_str());
+                    ok = false;
+                    continue;
+                }
+                const size_t payload = tensor_payload_bytes(ti->qtype, ti->dims);
+                if (payload != lt.bytes) {
+                    std::fprintf(stderr, "[glimmer] idle loan: %s payload %zu != recorded %zu (qtype %d)\n",
+                                 lt.tensor_name.c_str(), payload, lt.bytes, ti->qtype);
+                    ok = false;
+                    continue;
+                }
+                raw.resize(lt.bytes);
+                gm.read_tensor_slice(shard_idx, *ti, 0, raw.data(), lt.bytes);
+                void* p = model.gpu_alloc_upload(0, raw.data(), lt.bytes);
+                if (!p) {
+                    std::fprintf(stderr, "[glimmer] idle loan: upload failed for %s\n", lt.tensor_name.c_str());
+                    ok = false;
+                    continue;
+                }
+                lt.mat->d_ptr = p;
+                // Re-point any alias that referenced the freed pointer
+                // (output_weight_draft aliases output_weight).
+                if (lt.mat == &model.output_weight && model.output_weight_draft.d_ptr == lt.old_ptr) {
+                    model.output_weight_draft.d_ptr = p;
+                }
+            }
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "[glimmer] idle loan: restore exception: %s\n", e.what());
+            ok = false;
+        } catch (...) {
+            ok = false;
+        }
+        loaned_.clear();
+        loan_active_ = false;
+        if (ok) {
+            destroy_captured_graphs();
+            update_rdna2_rocblas_min_t();
+            rt_info.vram_bytes[0] = model.vram_bytes[0] + ws[0].alloc_bytes;
+            std::fprintf(stderr, "[glimmer] idle loan: restored\n");
+        } else if (err) {
+            *err = "idle loan restore failed; engine weights may be incomplete";
+        }
+        return ok;
+    }
+
+    bool idle_loan_active() const { return loan_active_; }
 
     ~Impl() {
         for (int d = 0; d < model.num_gpus; ++d) {
@@ -6502,6 +6675,18 @@ bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>&
                                         double& out_agg_tok_s, double& out_p95_step_ms) {
     return impl_->run_batch_benchmark_impl(prompts, max_tokens, opts, out_generations,
                                            out_prefill_s, out_decode_s, out_agg_tok_s, out_p95_step_ms);
+}
+
+bool GlimmerEngine::evict_weights_for_loan(size_t need_bytes, size_t* freed_out, std::string* err) {
+    return impl_->evict_weights_for_loan(need_bytes, freed_out, err);
+}
+
+bool GlimmerEngine::restore_idle_loan(std::string* err) {
+    return impl_->restore_idle_loan(err);
+}
+
+bool GlimmerEngine::idle_loan_active() const {
+    return impl_->idle_loan_active();
 }
 
 } // namespace strata::glimmer

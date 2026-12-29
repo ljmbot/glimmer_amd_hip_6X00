@@ -202,6 +202,16 @@ public:
                              double& out_prefill_s, double& out_decode_s,
                              double& out_agg_tok_s, double& out_p95_step_ms);
 
+    // Idle-miner loan: evict non-repacked weights to free `need_bytes`
+    // of VRAM for a miner. Single-GPU only, and requires weight slabs
+    // disabled (GLIMMER_WEIGHT_SLABS=0). Returns false with `err` set
+    // when the loan cannot be granted. restore_idle_loan() re-uploads
+    // the evicted tensors from the GGUF. The miner never sees engine
+    // pointers: this is a true free.
+    bool evict_weights_for_loan(size_t need_bytes, size_t* freed_out, std::string* err);
+    bool restore_idle_loan(std::string* err = nullptr);
+    bool idle_loan_active() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;

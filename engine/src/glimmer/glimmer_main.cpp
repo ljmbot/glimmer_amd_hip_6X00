@@ -3,8 +3,10 @@
 #include "glimmer_engine.hpp"
 #include "glimmer_gguf.hpp"
 #include "glimmer_protocol.hpp"
+#include "strata/bridge/idle_bridge.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -517,6 +519,21 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
     std::string line;
     bool eof_seen = false;
 
+    // Idle-miner bridge. Phase 2: IDLE_START evicts weights (the loan);
+    // IDLE_PAUSE restores them. The miner library itself is wired in
+    // Phase 3; until then IDLE_START only evicts and reports, which is
+    // enough to exercise the eviction/restore cycle.
+    strata::bridge::IdleBridge idle_bridge;
+    bool idle_loan_active = false;
+    std::array<uint64_t, 4> idle_big_{};
+    void* idle_small_ = nullptr;
+    std::string idle_lib_path;
+    std::string idle_args;
+    const char* idle_lib_env = std::getenv("GLIMMER_IDLE_MINER_LIB");
+    if (idle_lib_env && *idle_lib_env) idle_lib_path = idle_lib_env;
+    const char* idle_args_env = std::getenv("GLIMMER_IDLE_MINER_ARGS");
+    if (idle_args_env && *idle_args_env) idle_args = idle_args_env;
+
     auto elapsed_ms_since = [](std::chrono::steady_clock::time_point tp) -> double {
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tp).count();
     };
@@ -578,6 +595,169 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 if (slots[static_cast<size_t>(s)].active) engine.batch_cancel(s);
             }
             return 0;
+        }
+        if (line == "IDLE_START" || line.rfind("IDLE_START ", 0) == 0) {
+            // Phase 3: evict weights, allocate the spec §3 ranges
+            // (4 x 512 MiB big slots + 256 MiB small scratch), start
+            // the miner. The miner never sees engine pointers: the
+            // eviction is a true free and the ranges are fresh
+            // cudaMallocs the engine hands over.
+            if (idle_loan_active) {
+                std::printf("ERR IDLE_START: loan already active\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (gpus != 1) {
+                std::printf("ERR IDLE_START: idle loan requires --gpus 1\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (idle_lib_path.empty()) {
+                std::printf("ERR IDLE_START: GLIMMER_IDLE_MINER_LIB not set\n");
+                std::fflush(stdout);
+                continue;
+            }
+            // Args come from the environment, never the protocol line
+            // (the line carries no wallet). The caller passes the
+            // line's trailing text through only if it looks like a
+            // library path, which it never should: refuse it.
+            size_t freed = 0;
+            std::string err;
+            // Evict 2560 MiB, not just the 2304 MiB of ranges: the
+            // ranges stay allocated across cycles, and the ROCm
+            // runtime rounds every restored tensor up to 2 MiB, so
+            // restore needs headroom above the freed amount.
+            if (!engine.evict_weights_for_loan(2560ull << 20, &freed, &err)) {
+                std::fprintf(stderr, "[glimmer] IDLE_START refused: %s\n", err.c_str());
+                std::printf("ERR IDLE_START: %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            // Ranges: the small pool is allocated once and kept for
+            // the process lifetime (GPU init carves from it; the
+            // library refuses a new small pool). The big slots are
+            // freed on pause to make room for restored weights and
+            // re-allocated on the next start (the library adopts
+            // new big ranges after a completed pause).
+            if (!idle_small_) {
+                void* small_p = nullptr;
+                if (cudaMalloc(&small_p, 256ull << 20) != cudaSuccess || !small_p) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[glimmer] IDLE_START: small pool alloc failed\n");
+                    engine.restore_idle_loan();
+                    std::printf("ERR IDLE_START: small pool allocation failed\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                idle_small_ = small_p;
+            }
+            uint64_t big[4] = {};
+            bool alloc_ok = true;
+            for (int i = 0; i < 4; ++i) {
+                void* p = nullptr;
+                if (cudaMalloc(&p, 512ull << 20) != cudaSuccess || !p) {
+                    (void)cudaGetLastError();
+                    std::fprintf(stderr, "[glimmer] IDLE_START: big slot %d alloc failed\n", i);
+                    alloc_ok = false;
+                    break;
+                }
+                big[i] = reinterpret_cast<uint64_t>(p);
+            }
+            if (!alloc_ok) {
+                for (int i = 0; i < 4; ++i) if (big[i]) cudaFree(reinterpret_cast<void*>(big[i]));
+                engine.restore_idle_loan();
+                std::printf("ERR IDLE_START: range allocation failed\n");
+                std::fflush(stdout);
+                continue;
+            }
+            strata::bridge::IdleResult lr = idle_bridge.load(idle_lib_path, &err);
+            if (lr != strata::bridge::IdleResult::Ok) {
+                std::fprintf(stderr, "[glimmer] IDLE_START: load failed: %s\n", err.c_str());
+                for (int i = 0; i < 4; ++i) cudaFree(reinterpret_cast<void*>(big[i]));
+                engine.restore_idle_loan();
+                std::printf("ERR IDLE_START: %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
+            const auto sr = idle_bridge.start(big, reinterpret_cast<uint64_t>(idle_small_),
+                                              256ull << 20, idle_args);
+            if (sr != strata::bridge::IdleResult::Ok) {
+                std::fprintf(stderr, "[glimmer] IDLE_START: pm_start_ex refused: %s\n",
+                             idle_bridge.last_error().c_str());
+                for (int i = 0; i < 4; ++i) cudaFree(reinterpret_cast<void*>(big[i]));
+                engine.restore_idle_loan();
+                std::printf("ERR IDLE_START: miner refused\n");
+                std::fflush(stdout);
+                continue;
+            }
+            idle_big_ = {big[0], big[1], big[2], big[3]};
+            idle_loan_active = true;
+            std::printf("IDLE_OK freed=%zu\n", freed);
+            std::fflush(stdout);
+            continue;
+        }
+        if (line.rfind("IDLE_PAUSE ", 0) == 0) {
+            const auto f = split_ws(line);
+            int timeout_ms = 10000;
+            if (f.size() != 2 || !parse_strict_int(f[1], timeout_ms) || timeout_ms < 0) {
+                std::printf("ERR IDLE_PAUSE requires valid <timeout_ms>\n");
+                std::fflush(stdout);
+                continue;
+            }
+            if (!idle_loan_active) {
+                std::printf("IDLE_PAUSED\n");
+                std::fflush(stdout);
+                continue;
+            }
+            // Phase 3: pause the miner (drain), free the handed ranges,
+            // then restore the evicted weights. A NotDrained pause is
+            // fatal for the session: never run compute, never restore
+            // under a live miner.
+            const auto pres = idle_bridge.pause(timeout_ms);
+            if (pres == strata::bridge::IdleResult::NotDrained) {
+                std::fprintf(stderr, "[glimmer] IDLE_PAUSE: miner did not drain in %d ms\n", timeout_ms);
+                std::printf("ERR IDLE_PAUSE: not drained\n");
+                std::fflush(stdout);
+                continue;
+            }
+            // Free the big slots so the restored weights fit; the
+            // small pool stays (GPU init carved from it).
+            for (auto b : idle_big_) if (b) cudaFree(reinterpret_cast<void*>(b));
+            idle_big_ = {};
+            idle_loan_active = false;
+            if (pres == strata::bridge::IdleResult::DrainedFailed) {
+                // The miner drained but failed: the loan is still owed.
+                // Restore the evicted weights exactly like the Ok path;
+                // skipping this leaves the engine serving on freed
+                // memory (next GEN hangs) and the loan state split
+                // from the library's latched failed flag.
+                std::string err;
+                if (!engine.restore_idle_loan(&err)) {
+                    std::fprintf(stderr, "[glimmer] IDLE_PAUSE: restore after miner failure failed: %s\n", err.c_str());
+                    std::printf("ERR IDLE_PAUSE: restore failed\n");
+                    std::fflush(stdout);
+                    continue;
+                }
+                std::fprintf(stderr, "[glimmer] IDLE_PAUSE: miner drained but failed; weights restored\n");
+                std::printf("IDLE_FAILED\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::string err;
+            if (!engine.restore_idle_loan(&err)) {
+                std::fprintf(stderr, "[glimmer] IDLE_PAUSE: restore failed: %s\n", err.c_str());
+                std::printf("ERR IDLE_PAUSE: restore failed\n");
+                std::fflush(stdout);
+                continue;
+            }
+            std::printf("IDLE_PAUSED\n");
+            std::fflush(stdout);
+            continue;
+        }
+        if (line == "IDLE_STATUS") {
+            std::printf("IDLE_STATUS %s\n", idle_loan_active ? "loan-active" : "idle");
+            std::fflush(stdout);
+            continue;
         }
         if (line == "STOP") {
             for (int s = 0; s < n_slots; ++s) {
