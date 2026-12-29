@@ -1,35 +1,42 @@
-# Idle mining (QTC / qHash) on Glimmer (RDNA2)
+# QTC idle mining: Qubitcoin on the Glimmer engine's card
 
-Mine Qubitcoin while the Glimmer server is idle, on the same
-RX 6800 XT the model serves on. The engine evicts non-repacked
-weights to free VRAM, the miner uses it, and a request pauses
-the miner and restores the weights. Built and verified
-2026-12-28/29 against `~/strata-glimmer-rdna2-test` @ 59e479213
-and the QTC library in `~/qhash-idle`. Plan:
-`~/qhash/strata_idle_plan.md`.
+Mine Qubitcoin (QTC, qHash) on the same RX 6800 XT the Strata Glimmer
+engine serves on, in the gaps between requests. The engine evicts
+non-repacked weights to free VRAM, the miner uses it, and a request
+pauses the miner and restores the weights. Built and verified
+2026-12-28/29 against this fork at 59e479213, with the QTC miner
+library built separately. The miner is a separate shared library
+(`libqtc_idle.so`) that the engine loads with `dlopen`; this repo
+only carries the engine-side loan and bridge. The miner library
+itself is not in this repo.
+
+This page is about the engine side. The `idle_miner` config block
+below is read by the server in `~/strata/terminal`, which passes it
+to the engine as the `GLIMMER_IDLE_MINER_LIB` / `GLIMMER_IDLE_MINER_ARGS`
+environment variables.
 
 ## Quick start
 
-1. Build the miner library (kernel path baked in):
-
-   ```
-   cd ~/qhash-idle
-   QTC_KERNEL_SOURCE="$PWD/qhash_rdna2_v2.cl" ./build.sh
-   ```
+1. Build the miner library (separate repo, kernel path baked in):
+   `libqtc_idle.so` is built from the QTC miner library, not from
+   this repo. Point `QTC_KERNEL_SOURCE` at its
+   `qhash_rdna2_v2.cl` and run its `build.sh`.
 
 2. Build the engine (HIP, gfx1030):
 
    ```
-   cd ~/strata-glimmer-rdna2-test/build-glimmer-rdna2-opt
+   cd <this repo>/build-glimmer-rdna2-opt
    cmake --build . --target strata-glimmer -j$(nproc)
    ```
 
-3. Add an `idle_miner` block to the run config:
+3. Add an `idle_miner` block to the run config (the server in
+   `~/strata/terminal` reads it; `lib` is the path to the built
+   miner library):
 
    ```json
    "idle_miner": {
      "enabled": true,
-     "lib": "/home/lmeek/qhash-idle/build/libqtc_idle.so",
+     "lib": "<path to build>/libqtc_idle.so",
      "args": "host=qtc-sg.lproute.com port=8610 wallet=<your wallet> worker=idle log_level=status status_secs=10",
      "idle_delay_s": 60,
      "max_session_s": 1200,
@@ -108,24 +115,17 @@ mining until removed.
 
 ## Tests
 
-- Bridge: `engine/src/bridge/tests/` (fake miner library,
-  24 checks).
-- Coordinator: `~/qhash-idle/test_idle_miner_coordinator.py`
-  (26 checks, fake engine).
-- Fault isolation: `~/qhash-idle/fault_inject.py` (injected
-  launch fault), `~/qhash-idle/fault_badpool.py` (dead pool).
-- Power: `~/qhash-idle/power_measure.py` (60 s mining sample).
-- Library: `~/qhash-idle/test_smoke.py`, `test_pool.py`,
-  `test_yiimp_pool.py`, `test_cpu_verify` (12/12 vectors).
-- End-to-end: `~/qhash-idle/phase3_live.py`; soak:
-  `~/qhash-idle/soak.py` (default 6 x 10 min cycles; redirect
-  stdout to a file — a background run that dies silently loses
-  its verdict).
+- Bridge: `engine/src/bridge/tests/` in this repo (fake miner
+  library, 24 checks).
+- Coordinator, fault isolation, power, library and end-to-end
+  tests live with the miner library, in the QTC repo. The
+  coordinator suite (`test_idle_miner_coordinator.py`, 26 checks,
+  fake engine) drives the server's `idle_miner` handling.
 
 ## Fork vs upstream
 
-All changes are in the local fork
-`~/strata-glimmer-rdna2-test` (branch
-`glimmer-rdna2-long-context`) and `~/strata`'s server. No
-upstream PR has been made; the integration is local until the
-soak and hardening pass.
+The engine-side changes are in this fork (branch
+`glimmer-rdna2-long-context`), and the server-side `idle_miner`
+handling is in `~/strata/terminal/serve/server.py` (uncommitted
+there). No upstream PR has been made; the integration is local
+until the soak and hardening pass.

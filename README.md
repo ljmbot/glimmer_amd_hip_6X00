@@ -8,6 +8,14 @@
 <h3 align="center">Run powerful AI on your own computer.</h3>
 <p align="center">Chat, code and work with images, locally.</p>
 
+<p align="center"><sub><b>Fork:</b> Strata Glimmer engine, tuned for AMD 6600, 6700 and 6800 series GPUs (RDNA2, gfx103x).
+This is not the main Strata app. The desktop and terminal apps here are upstream's;
+what this fork changes is the Glimmer engine, the HIP backend that serves models on
+those cards. Measured on an RX 6800 XT: reading a 65,536-token prompt
+took 460.5 s upstream and 198.4 s here, and follow-up turns resume from cached
+checkpoints instead of re-reading the whole prompt. See
+<a href="docs/GLIMMER_RDNA2.md">What this fork changes</a>.</sub></p>
+
 <p align="center">
   <a href="#models">Models</a> · <a href="#install"><b>Install</b></a> ·
   <a href="#hardware">Hardware</a> · <a href="#tools">Tools</a> ·
@@ -201,7 +209,7 @@ Follow the prompts to download and start a model. [Terminal guide](docs/TERMINAL
 | **NVIDIA GeForce RTX 20 / 30 / 40 / 50 series** · Windows & Linux | [NVIDIA setup](docs/INSTALL.md#what-you-need) |
 | **NVIDIA GTX 10 (Pascal), Tesla P40, Tesla V100** · Windows & Linux | [Older NVIDIA GPUs](docs/OLDER_GPUS.md) · [V100](docs/NVIDIA_V100.md) |
 | **AMD Radeon RX 9060 / 9070 & AI PRO R9700 (RDNA 4), RX 7600 / 7700 / 7800 / 7900 (RDNA 3)** · Windows & Linux | [AMD setup](docs/AMD_HIP.md) |
-| **AMD Radeon RX 6700 / 6800 / 6900 (RDNA 2)** · Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) |
+| **AMD Radeon RX 6600, 6700 and 6800 series (RDNA2, gfx103x)** · Windows & Linux | [RX 6000 setup](docs/AMD_HIP.md#rdna2-gfx1030) · [What this fork changes](docs/GLIMMER_RDNA2.md) |
 | **AMD Ryzen AI Max · Strix Halo** · Windows & Linux | [Strix Halo setup](docs/STRIX_HALO.md) |
 | **Intel Arc Pro B70 / B-Series** · Windows & Linux | [Intel setup](docs/INTEL_ARC.md) |
 | **Apple Silicon · M1 or newer** · macOS | [Mac setup](docs/MAC.md) |
