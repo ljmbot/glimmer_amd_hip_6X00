@@ -418,6 +418,11 @@ if(STRATA_ENABLE_HIP)
     # not built by default: cmake --build <dir> --target tune_glimmer_rocblas
     add_executable(tune_glimmer_rocblas EXCLUDE_FROM_ALL tools/tune_glimmer_rocblas.cpp)
     target_link_libraries(tune_glimmer_rocblas PRIVATE hip::host "${_glimmer_rocblas_lib}")
+    # rocBLAS solution tuner for the RDNA2 prefill attention GEMMs
+    # (GLIMMER_ATTN_ROCBLAS_TUNING / _F16); not built by default:
+    # cmake --build <dir> --target tune_glimmer_attn
+    add_executable(tune_glimmer_attn EXCLUDE_FROM_ALL tools/tune_glimmer_attn.cpp)
+    target_link_libraries(tune_glimmer_attn PRIVATE hip::host "${_glimmer_rocblas_lib}")
   endif()
 else()
   set(_glimmer_libs

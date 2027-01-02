@@ -16,6 +16,8 @@
 
 #include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace strata::bridge {
 
@@ -53,6 +55,15 @@ public:
     IdleResult start(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
                      const std::string& args);
 
+    // As start(), plus handed ranges: flat (address, bytes) pairs for
+    // engine-owned weight blocks the miner may carve from. Uses
+    // pm_start_ranges when the library provides it, else falls back
+    // to start() (ranges unused). The engine keeps the blocks
+    // allocated either way.
+    IdleResult start_with_ranges(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                                 const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                                 const std::string& args);
+
     // Pause the miner. Returns Ok (0), DrainedFailed (1), or
     // NotDrained (-1). Caller must not run compute on NotDrained.
     IdleResult pause(int timeout_ms);
@@ -67,6 +78,8 @@ private:
     void* handle_ = nullptr;
     int (*pm_start_ex_fn_)(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
                            const char* args) = nullptr;
+    int (*pm_start_ranges_fn_)(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                               const uint64_t* ranges, size_t n_ranges, const char* args) = nullptr;
     int (*pm_pause_fn_)(int timeout_ms) = nullptr;
     std::string last_error_;
 };

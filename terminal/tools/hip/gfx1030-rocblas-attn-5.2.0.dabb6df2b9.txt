@@ -1,0 +1,85 @@
+# rocBLAS solution indices for the Glimmer RDNA2 prefill attention GEMMs (scores: S[n_keys x n_cols] = Kt^T * Qp;
+# values: O[head_dim x n_cols] += Vt * P; FP32 accumulate). Valid for this architecture and rocBLAS build only.
+# rows: glimmer <M> <K> <N bucket> <solution>   (scores: M=n_keys, K=head_dim; values: M=head_dim, K=n_keys)
+# FP32 scores and values rows (GLIMMER_ATTN_ROCBLAS_TUNING).
+STRATA_GLIMMER_ROCBLAS_TUNING_V1 gfx1030 5.2.0.dabb6df2b9
+glimmer 256 128 256 default   # 0.0100533 ms
+glimmer 128 256 256 default   # 0.0105733 ms
+glimmer 256 128 512 default   # 0.0112533 ms
+glimmer 128 256 512 -1086327303   # 0.0127333 ms -> 0.0116533 ms
+glimmer 256 128 1024 -1086325694   # 0.0153733 ms -> 0.0135467 ms
+glimmer 128 256 1024 default   # 0.0148397 ms
+glimmer 256 128 2048 default   # 0.01692 ms
+glimmer 128 256 2048 -1086327327   # 0.0223067 ms -> 0.0185333 ms
+glimmer 256 128 4096 -1086325870   # 0.03304 ms -> 0.02604 ms
+glimmer 128 256 4096 -1086327068   # 0.0359467 ms -> 0.02872 ms
+glimmer 256 128 8192 default   # 0.0453067 ms
+glimmer 128 256 8192 -1086327054   # 0.0671867 ms -> 0.0446 ms
+glimmer 256 128 16384 default   # 0.0794663 ms
+glimmer 128 256 16384 -1086327086   # 0.10184 ms -> 0.07484 ms
+glimmer 256 128 32768 default   # 0.12948 ms
+glimmer 128 256 32768 -1086327081   # 0.237707 ms -> 0.130706 ms
+glimmer 256 128 49152 default   # 0.190293 ms
+glimmer 128 256 49152 -1086327069   # 0.349053 ms -> 0.180653 ms
+glimmer 256 128 65536 default   # 0.235306 ms
+glimmer 128 256 65536 -1086327053   # 0.451386 ms -> 0.23716 ms
+glimmer 1024 128 256 -1086325664   # 0.0152533 ms -> 0.0133867 ms
+glimmer 128 1024 256 -1086327354   # 0.06068 ms -> 0.0292533 ms
+glimmer 1024 128 512 default   # 0.01636 ms
+glimmer 128 1024 512 -1086327272   # 0.0391067 ms -> 0.0337467 ms
+glimmer 1024 128 1024 -1086325597   # 0.0304133 ms -> 0.025853 ms
+glimmer 128 1024 1024 -1086327272   # 0.0599733 ms -> 0.0416 ms
+glimmer 1024 128 2048 default   # 0.04536 ms
+glimmer 128 1024 2048 -1086327150   # 0.0765333 ms -> 0.0585067 ms
+glimmer 1024 128 4096 default   # 0.0768667 ms
+glimmer 128 1024 4096 default   # 0.0847733 ms
+glimmer 1024 128 8192 default   # 0.13084 ms
+glimmer 128 1024 8192 -1086327083   # 0.382453 ms -> 0.14012 ms
+glimmer 1024 128 16384 default   # 0.236106 ms
+glimmer 128 1024 16384 -1086327086   # 0.833106 ms -> 0.256626 ms
+glimmer 1024 128 32768 -1086325583   # 0.574933 ms -> 0.457133 ms
+glimmer 128 1024 32768 default   # 0.500919 ms
+glimmer 1024 128 49152 -1086325583   # 0.903946 ms -> 0.680173 ms
+glimmer 128 1024 49152 -1086327113   # 1.32238 ms -> 0.747192 ms
+glimmer 1024 128 65536 -1086325583   # 1.647 ms -> 0.905919 ms
+glimmer 128 1024 65536 -1086327056   # 1.72645 ms -> 0.985865 ms
+glimmer 2048 128 256 default   # 0.0166533 ms
+glimmer 128 2048 256 -1086327354   # 0.11268 ms -> 0.04788 ms
+glimmer 2048 128 512 -1086325597   # 0.0331067 ms -> 0.0262533 ms
+glimmer 128 2048 512 -1086327131   # 0.07324 ms -> 0.0577067 ms
+glimmer 2048 128 1024 default   # 0.0463333 ms
+glimmer 128 2048 1024 -1086327327   # 0.09372 ms -> 0.075133 ms
+glimmer 2048 128 2048 default   # 0.07904 ms
+glimmer 128 2048 2048 -1086327150   # 0.143333 ms -> 0.10592 ms
+glimmer 2048 128 4096 -1086325575   # 0.141493 ms -> 0.12964 ms
+glimmer 128 2048 4096 -1086327070   # 0.268013 ms -> 0.156746 ms
+glimmer 2048 128 8192 -1086325611   # 0.265253 ms -> 0.24152 ms
+glimmer 128 2048 8192 -1086327054   # 0.521226 ms -> 0.2674 ms
+glimmer 2048 128 16384 -1086325619   # 0.557053 ms -> 0.471293 ms
+glimmer 128 2048 16384 -1086327086   # 0.543933 ms -> 0.504249 ms
+glimmer 2048 128 32768 -1086325583   # 1.09619 ms -> 0.899079 ms
+glimmer 128 2048 32768 -1086327156   # 1.10056 ms -> 1.00953 ms
+glimmer 2048 128 49152 -1086325583   # 1.40308 ms -> 1.33289 ms
+glimmer 128 2048 49152 -1086327133   # 2.60569 ms -> 1.48582 ms
+glimmer 2048 128 65536 -1086325583   # 3.40642 ms -> 1.7686 ms
+glimmer 128 2048 65536 -1086327056   # 3.40585 ms -> 1.95456 ms
+glimmer 4096 128 256 -1086325700   # 0.0332133 ms -> 0.02924 ms
+glimmer 128 4096 256 -1086327354   # 0.198493 ms -> 0.0860533 ms
+glimmer 4096 128 512 default   # 0.0457067 ms
+glimmer 128 4096 512 -1086327131   # 0.19596 ms -> 0.105053 ms
+glimmer 4096 128 1024 default   # 0.0777333 ms
+glimmer 128 4096 1024 -1086327327   # 0.190373 ms -> 0.1374 ms
+glimmer 4096 128 2048 default   # 0.13448 ms
+glimmer 128 4096 2048 -1086327150   # 0.277386 ms -> 0.200226 ms
+glimmer 4096 128 4096 -1086325611   # 0.25588 ms -> 0.24116 ms
+glimmer 128 4096 4096 default   # 0.301666 ms
+glimmer 4096 128 8192 default   # 0.459813 ms
+glimmer 128 4096 8192 -1086327074   # 1.04533 ms -> 0.542426 ms
+glimmer 4096 128 16384 default   # 0.900159 ms
+glimmer 128 4096 16384 -1086327133   # 1.96722 ms -> 1.10052 ms
+glimmer 4096 128 32768 default   # 1.77028 ms
+glimmer 128 4096 32768 -1086327156   # 3.62232 ms -> 2.09494 ms
+glimmer 4096 128 49152 default   # 2.76936 ms
+glimmer 128 4096 49152 -1086327133   # 5.26317 ms -> 3.07209 ms
+glimmer 4096 128 65536 -1086325583   # 7.5451 ms -> 3.70603 ms
+glimmer 128 4096 65536 -1086327072   # 6.91899 ms -> 4.11937 ms

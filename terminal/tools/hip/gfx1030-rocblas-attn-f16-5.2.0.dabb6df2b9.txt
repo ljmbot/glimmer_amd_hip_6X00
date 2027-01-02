@@ -1,0 +1,45 @@
+# rocBLAS solution indices for the Glimmer RDNA2 prefill attention GEMMs (scores: S[n_keys x n_cols] = Kt^T * Qp;
+# values: O[head_dim x n_cols] += Vt * P; FP32 accumulate). Valid for this architecture and rocBLAS build only.
+# rows: glimmer <M> <K> <N bucket> <solution>   (scores: M=n_keys, K=head_dim; values: M=head_dim, K=n_keys)
+# FP16 scores rows only (GLIMMER_ATTN_ROCBLAS_TUNING_F16).
+STRATA_GLIMMER_ROCBLAS_TUNING_V1 gfx1030 5.2.0.dabb6df2b9
+glimmer 256 128 256 -1086325261   # 0.0149867 ms -> 0.00972 ms
+glimmer 256 128 512 -1086325331   # 0.0103067 ms -> 0.00958667 ms
+glimmer 256 128 1024 -1086325357   # 0.01188 ms -> 0.0108133 ms
+glimmer 256 128 2048 -1086325174   # 0.01364 ms -> 0.0125867 ms
+glimmer 256 128 4096 default   # 0.0176667 ms
+glimmer 256 128 8192 -1086325113   # 0.0330933 ms -> 0.0268133 ms
+glimmer 256 128 16384 default   # 0.0481067 ms
+glimmer 256 128 32768 -1086325113   # 0.0832667 ms -> 0.0783333 ms
+glimmer 256 128 49152 default   # 0.11084 ms
+glimmer 256 128 65536 -1086325346   # 0.146453 ms -> 0.139147 ms
+glimmer 1024 128 256 -1086325332   # 0.0129733 ms -> 0.01088 ms
+glimmer 1024 128 512 default   # 0.0116667 ms
+glimmer 1024 128 1024 default   # 0.01608 ms
+glimmer 1024 128 2048 default   # 0.0332 ms
+glimmer 1024 128 4096 -1086325135   # 0.0559463 ms -> 0.0482933 ms
+glimmer 1024 128 8192 -1086325346   # 0.08508 ms -> 0.0784933 ms
+glimmer 1024 128 16384 default   # 0.143867 ms
+glimmer 1024 128 32768 default   # 0.274706 ms
+glimmer 1024 128 49152 -1086325150   # 0.457946 ms -> 0.388933 ms
+glimmer 1024 128 65536 -1086325117   # 0.815372 ms -> 0.516333 ms
+glimmer 2048 128 256 default   # 0.0119333 ms
+glimmer 2048 128 512 default   # 0.0172667 ms
+glimmer 2048 128 1024 default   # 0.0331867 ms
+glimmer 2048 128 2048 -1086325374   # 0.0572267 ms -> 0.048813 ms
+glimmer 2048 128 4096 -1086325124   # 0.100533 ms -> 0.07892 ms
+glimmer 2048 128 8192 -1086325346   # 0.16284 ms -> 0.139573 ms
+glimmer 2048 128 16384 -1086325124   # 0.287866 ms -> 0.262933 ms
+glimmer 2048 128 32768 -1086325117   # 0.757412 ms -> 0.514946 ms
+glimmer 2048 128 49152 -1086325117   # 0.844746 ms -> 0.774306 ms
+glimmer 2048 128 65536 -1086325124   # 1.86092 ms -> 1.03426 ms
+glimmer 4096 128 256 default   # 0.0184133 ms
+glimmer 4096 128 512 -1086325356   # 0.0349467 ms -> 0.03092 ms
+glimmer 4096 128 1024 -1086325374   # 0.0588533 ms -> 0.048533 ms
+glimmer 4096 128 2048 -1086325347   # 0.10056 ms -> 0.0788667 ms
+glimmer 4096 128 4096 -1086325117   # 0.209746 ms -> 0.13964 ms
+glimmer 4096 128 8192 default   # 0.27412 ms
+glimmer 4096 128 16384 -1086325117   # 0.593013 ms -> 0.513853 ms
+glimmer 4096 128 32768 -1086325117   # 1.09967 ms -> 1.02028 ms
+glimmer 4096 128 49152 -1086325124   # 1.63753 ms -> 1.52269 ms
+glimmer 4096 128 65536 -1086325117   # 3.48858 ms -> 2.06617 ms

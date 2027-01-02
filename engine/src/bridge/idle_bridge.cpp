@@ -64,6 +64,9 @@ IdleResult IdleBridge::load(const std::string& lib_path, std::string* err) {
         if (err) *err = last_error_;
         return IdleResult::LoadError;
     }
+    // Optional: handed-range start. Absence is not an error; start_with_ranges
+    // falls back to pm_start_ex (the library simply ignores evicted blocks).
+    pm_start_ranges_fn_ = resolve<decltype(pm_start_ranges_fn_)>(h, "pm_start_ranges", nullptr);
     last_error_.clear();
     return IdleResult::Ok;
 }
@@ -75,6 +78,20 @@ IdleResult IdleBridge::start(const uint64_t big[4], uint64_t small, uint64_t sma
     const int rc = pm_start_ex_fn_(big, small, small_bytes, args.empty() ? nullptr : args.c_str());
     if (rc == 0) return IdleResult::Ok;
     last_error_ = "idle miner: pm_start_ex refused (bad args, changed memory/args, or failed)";
+    return IdleResult::Refused;
+}
+
+IdleResult IdleBridge::start_with_ranges(const uint64_t big[4], uint64_t small, uint64_t small_bytes,
+                                         const std::vector<std::pair<uint64_t, uint64_t>>& ranges,
+                                         const std::string& args) {
+    if (!pm_start_ranges_fn_) return start(big, small, small_bytes, args);
+    std::vector<uint64_t> flat;
+    flat.reserve(ranges.size() * 2);
+    for (const auto& r : ranges) { flat.push_back(r.first); flat.push_back(r.second); }
+    const int rc = pm_start_ranges_fn_(big, small, small_bytes, flat.empty() ? nullptr : flat.data(),
+                                       flat.size(), args.empty() ? nullptr : args.c_str());
+    if (rc == 0) return IdleResult::Ok;
+    last_error_ = "idle miner: pm_start_ranges refused (bad args, changed memory/args, or failed)";
     return IdleResult::Refused;
 }
 

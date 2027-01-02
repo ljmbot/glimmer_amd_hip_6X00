@@ -450,7 +450,10 @@ struct DeviceWorkspace {
     rocblas_handle rb_handle = nullptr;
     __half* rb_c_f16 = nullptr;
     size_t rb_c_f16_elems = 0;
+    __half* gemm_attn_qp16 = nullptr;  // FP16 packed queries for GLIMMER_GEMM_ATTN_FP16
     rocblas_tuning::Table rb_tuning;  // GLIMMER_ROCBLAS_TUNING solution table (empty unless loaded)
+    rocblas_tuning::Table rb_attn_tuning;      // GLIMMER_ATTN_ROCBLAS_TUNING (FP32 scores + values)
+    rocblas_tuning::Table rb_attn_tuning_f16;  // GLIMMER_ATTN_ROCBLAS_TUNING_F16 (FP16 scores)
 #endif
     // Zero-BLAS cleanroom HIP backend (native Wave32 WMMA + tiled dense GEMMs).
 
@@ -827,6 +830,11 @@ struct GlimmerEngine::Impl {
     // 2 = global + sliding-window layers (default). Only used for solo chunks of >= kGemmAttnMinT rows.
     const int gemm_attn_mode = (std::getenv("GLIMMER_GEMM_ATTN") != nullptr)
                                    ? std::clamp(std::atoi(std::getenv("GLIMMER_GEMM_ATTN")), 0, 2) : 2;
+    // Opt-in FP16 prefill attention (GLIMMER_GEMM_ATTN_FP16=1, default off): Q/K/V, scores and
+    // probabilities in FP16 via rocBLAS HSH with FP32 accumulate; the online-softmax state
+    // (o, m, lsum) stays FP32. Changes attention rounding vs the exact FP32 path.
+    const bool gemm_attn_fp16 = (std::getenv("GLIMMER_GEMM_ATTN_FP16") != nullptr &&
+                                 std::atoi(std::getenv("GLIMMER_GEMM_ATTN_FP16")) != 0);
     // GLIMMER_GEMM_ATTN_DEBUG: 1 = time the path, 2 = also recompute every layer-chunk with the tiled
     // kernel on the same inputs and report the difference (the tiled result is the one kept).
     const int gemm_attn_debug_level = (std::getenv("GLIMMER_GEMM_ATTN_DEBUG") != nullptr)
@@ -934,6 +942,34 @@ struct GlimmerEngine::Impl {
     bool prof_ops_active = false;
     CudaEventGuard ev_op0;
     CudaEventGuard ev_op1;
+    // Prefill phase profile (GLIMMER_PREFILL_PROFILE=1): event-timed segments of
+    // forward_target_body for chunks of >= 96 rows. 0=qkvg 1=attn(+kv write)
+    // 2=wo 3=ffn+norms 4=chunk total. Off by default; no behaviour change.
+    bool pf_profile = false;
+    double pf_ms[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    long long pf_calls[9] = {0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CudaEventGuard pf_ev_s[9], pf_ev_e[9];
+    bool pf_ev_ready = false;
+    void pf_seg(int cat, bool start, cudaStream_t stream) {
+        if (!pf_profile) return;
+        if (!pf_ev_ready) {
+            for (int i = 0; i < 9; ++i) { pf_ev_s[i].create(0); pf_ev_e[i].create(0); }
+            pf_ev_ready = true;
+        }
+        if (start) { cudaEventRecord(pf_ev_s[cat].get(), stream); return; }
+        cudaEventRecord(pf_ev_e[cat].get(), stream);
+        cudaEventSynchronize(pf_ev_e[cat].get());
+        float ms = 0.0f;
+        cudaEventElapsedTime(&ms, pf_ev_s[cat].get(), pf_ev_e[cat].get());
+        pf_ms[cat] += ms; ++pf_calls[cat];
+    }
+    void report_pf_profile() {
+        if (!pf_profile) return;
+        const char* names[9] = {"qkvg", "attn", "wo", "ffn+norms", "chunk_total", "dequant", "gemm", "ffn_gate_up", "ffn_down"};
+        for (int i = 0; i < 9; ++i)
+            std::fprintf(stderr, "[PREFILL-PROFILE] %s %.1f ms over %lld calls\n", names[i], pf_ms[i], pf_calls[i]);
+        for (int i = 0; i < 9; ++i) { pf_ms[i] = 0; pf_calls[i] = 0; }
+    }
 
     // Compact modulo ring capacities (no power-of-2 4096 rounding)
     int target_sw_win = 0;
@@ -1366,7 +1402,9 @@ struct GlimmerEngine::Impl {
           prof_ops(opts.profile_ops ||
                    (std::getenv("GLIMMER_PROFILE_OPS") != nullptr &&
                     std::atoi(std::getenv("GLIMMER_PROFILE_OPS")) != 0)),
-          prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") != nullptr)) {
+          prof_rounds(opts.profile_rounds || (std::getenv("GLIMMER_PROFILE") != nullptr)),
+          pf_profile((std::getenv("GLIMMER_PREFILL_PROFILE") != nullptr &&
+                      std::atoi(std::getenv("GLIMMER_PREFILL_PROFILE")) != 0)) {
 
         if (opts.gpus != 1 && opts.gpus != 2) {
             throw std::runtime_error("strata-glimmer supports --gpus 1 or 2");
@@ -1822,6 +1860,25 @@ struct GlimmerEngine::Impl {
                             std::fprintf(stderr, "[glimmer] rocBLAS tuning refused (%s): %s\n", tuning_path, tune_err.c_str());
                         }
                     }
+                    // Prefill attention tuning tables (optional; empty tables keep the default picks).
+                    for (int ai = 0; ai < 2; ++ai) {
+                        const char* env_name = ai == 0 ? "GLIMMER_ATTN_ROCBLAS_TUNING"
+                                                       : "GLIMMER_ATTN_ROCBLAS_TUNING_F16";
+                        const char* attn_path = std::getenv(env_name);
+                        if (!attn_path || !*attn_path) continue;
+                        std::string arch_name(prop.gcnArchName);
+                        if (const auto colon = arch_name.find(':'); colon != std::string::npos) arch_name.resize(colon);
+                        std::string attn_err;
+                        char attn_ver[128] = {0};
+                        auto& attn_table = ai == 0 ? w.rb_attn_tuning : w.rb_attn_tuning_f16;
+                        if (rocblas_get_version_string(attn_ver, sizeof attn_ver) == rocblas_status_success &&
+                            attn_table.load(attn_path, arch_name, attn_ver, attn_err)) {
+                            std::fprintf(stderr, "[glimmer] attention tuning loaded (%s, %zu rows, %s %s)\n",
+                                         attn_path, attn_table.rows().size(), arch_name.c_str(), attn_ver);
+                        } else {
+                            std::fprintf(stderr, "[glimmer] attention tuning refused (%s): %s\n", attn_path, attn_err.c_str());
+                        }
+                    }
                 } else {
                     std::fprintf(stderr, "[glimmer] rocBLAS handle creation failed on dev %d (status=%d); DP4A prefill fallback\n",
                                  d, int(rb_st));
@@ -1874,6 +1931,14 @@ struct GlimmerEngine::Impl {
             w.attn_tail = w.attn_out + static_cast<size_t>(kMaxChunk) * q_dim;
             w.attn_tail_floats = arena_a_floats - static_cast<size_t>(kMaxChunk) * (3u * q_dim + 2048u);
             w.arena_b_floats = arena_b_floats;
+#if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
+            if (w.rb_handle != nullptr && cfg.n_kv > 0) {
+                // FP16 packed-query buffer for opt-in FP16 prefill attention: [kMaxChunk * group][head_dim].
+                w.gemm_attn_qp16 = w.alloc<__half>(static_cast<size_t>(kMaxChunk) *
+                                                   static_cast<size_t>(cfg.n_head / cfg.n_kv) *
+                                                   static_cast<size_t>(cfg.head_dim));
+            }
+#endif
 
             if (model.num_gpus == 2 && d != model.draft_device && model.df_cfg.enabled) {
                 w.tap_stage = w.alloc<float>(static_cast<size_t>(kMaxChunk) * static_cast<size_t>(H));
@@ -2587,20 +2652,22 @@ struct GlimmerEngine::Impl {
         return freed;
     }
 
-    // ---- Idle-miner weight-eviction loan -----------------------------------
-    // Evict non-repacked, individually-allocated weights so the miner
-    // can reuse their VRAM. Requires num_gpus == 1 and weight slabs
-    // disabled (GLIMMER_WEIGHT_SLABS=0); with slabs on, tensors are
-    // non-owning views into shared allocations and cannot be freed
-    // individually. The evicted tensors are re-uploaded from the GGUF
-    // by restore_idle_loan(). The library never sees a pointer into
-    // engine memory: this is a true free, and the miner allocates its
-    // own buffers from the freed VRAM.
-    bool evict_weights_for_loan(size_t need_bytes, size_t* freed_out, std::string* err) {
+    // Handed-range loan: evicted tensors keep their allocations. The
+    // engine records the blocks and hands them to the miner (see
+    // IDLE_START), which carves buffers from them; restore re-uploads
+    // into the same pointers, so restore can never OOM or fragment.
+    // Requires num_gpus == 1 and weight slabs disabled
+    // (GLIMMER_WEIGHT_SLABS=0); with slabs on, tensors are non-owning
+    // views into shared allocations and cannot be handed out singly.
+    // The library never sees a pointer into engine memory it may
+    // retain after a pause: ranges are re-adopted on every start.
+    bool evict_weights_for_loan(size_t need_bytes, size_t* freed_out,
+                                std::vector<std::pair<uint64_t, uint64_t>>* ranges_out,
+                                std::string* err) {
         if (loan_active_) { if (err) *err = "idle loan already active"; return false; }
         if (model.num_gpus != 1) { if (err) *err = "idle loan requires --gpus 1"; return false; }
         if (!weight_slabs.empty()) {
-            if (err) *err = "idle loan requires GLIMMER_WEIGHT_SLABS=0 (slab views cannot be freed individually)";
+            if (err) *err = "idle loan requires GLIMMER_WEIGHT_SLABS=0 (slab views cannot be handed out individually)";
             return false;
         }
         if (target_gguf_path.empty()) { if (err) *err = "no GGUF path for re-upload"; return false; }
@@ -2648,18 +2715,23 @@ struct GlimmerEngine::Impl {
         try {
             for (const auto& c : cands) {
                 if (freed >= need_bytes) break;
+                // Do not overshoot the target: restore needs the evicted
+                // total plus per-allocation rounding, and the slack over
+                // the evicted total is what keeps the last tensors from
+                // OOMing after a mining session.
+                if (freed + c.mat->bytes > need_bytes && freed > 0) break;
                 LoanedTensor lt;
                 lt.mat = c.mat;
                 lt.tensor_name = c.name;
                 lt.device = 0;
                 lt.bytes = c.mat->bytes;
                 lt.old_ptr = c.mat->d_ptr;
-                // True free via replace_gpu_alloc (frees old_ptr, keeps
-                // vram_bytes accounting). The tensor is re-uploaded on
-                // restore from the GGUF.
-                model.replace_gpu_alloc(0, lt.old_ptr, nullptr, lt.bytes, 0u);
+                // Hand the block to the miner (kept allocated; restore
+                // re-uploads into it). The tensor is logically evicted:
+                // compute must not use it while the loan is active.
                 c.mat->d_ptr = nullptr;
                 loaned_.push_back(lt);
+                if (ranges_out) ranges_out->push_back({reinterpret_cast<uint64_t>(lt.old_ptr), lt.bytes});
                 freed += lt.bytes;
             }
         } catch (...) {
@@ -2675,69 +2747,99 @@ struct GlimmerEngine::Impl {
         rt_info.vram_bytes[0] = model.vram_bytes[0] + ws[0].alloc_bytes;
         loan_active_ = true;
         if (freed_out) *freed_out = freed;
-        std::fprintf(stderr, "[glimmer] idle loan: evicted %zu tensors, freed %.1f MiB\n",
-                     loaned_.size(), static_cast<double>(freed) / (1024.0 * 1024.0));
+        if (ranges_out) std::fprintf(stderr, "[glimmer] idle loan: handed %zu tensors (%.1f MiB) to miner\n",
+                                     loaned_.size(), static_cast<double>(freed) / (1024.0 * 1024.0));
         return true;
     }
 
     // Re-upload every evicted tensor from the GGUF. Returns false if
     // any tensor could not be restored (the caller must not run
-    // compute in that case).
+    // compute in that case). Restored tensors are dropped from the
+    // pending list; un-restored ones stay, so a later pause can
+    // retry them instead of leaving the engine with NULL pointers.
     bool restore_idle_loan(std::string* err = nullptr) {
         if (!loan_active_ || loaned_.empty()) { loan_active_ = false; return true; }
         GLIMMER_CUDA_CHECK(cudaSetDevice(0));
         GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].stream));
         if (ws[0].copy_out_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_out_stream));
         if (ws[0].copy_in_stream) GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[0].copy_in_stream));
+        std::vector<LoanedTensor> pending;
         bool ok = true;
+        {
+            size_t f0 = 0, t0 = 0;
+            if (cudaMemGetInfo(&f0, &t0) == cudaSuccess) {
+                std::fprintf(stderr, "[glimmer] idle loan: restore entry free=%.1f MiB of %.1f MiB (%zu tensors)\n",
+                             static_cast<double>(f0) / (1024.0 * 1024.0), static_cast<double>(t0) / (1024.0 * 1024.0),
+                             loaned_.size());
+            }
+        }
+        // Restore in eviction order (attention first, then FFN): the
+        // configuration with the fewest failures observed (3 tensors
+        // vs 16 for largest-first). Pending tensors survive for retry.
+        const std::vector<LoanedTensor>& order = loaned_;
         try {
             auto gm = GgufReader::open(target_gguf_path);
             std::vector<uint8_t> raw;
-            for (auto& lt : loaned_) {
-                size_t shard_idx = 0;
-                const GgufTensorInfo* ti = gm.find_tensor(lt.tensor_name, &shard_idx);
-                if (!ti) {
-                    std::fprintf(stderr, "[glimmer] idle loan: tensor %s not found in GGUF\n", lt.tensor_name.c_str());
-                    ok = false;
-                    continue;
+            for (auto& lt : order) {
+                bool restored = false;
+                try {
+                    size_t shard_idx = 0;
+                    const GgufTensorInfo* ti = gm.find_tensor(lt.tensor_name, &shard_idx);
+                    if (!ti) {
+                        std::fprintf(stderr, "[glimmer] idle loan: tensor %s not found in GGUF\n", lt.tensor_name.c_str());
+                    } else {
+                        const size_t payload = tensor_payload_bytes(ti->qtype, ti->dims);
+                        if (payload != lt.bytes) {
+                            std::fprintf(stderr, "[glimmer] idle loan: %s payload %zu != recorded %zu (qtype %d)\n",
+                                         lt.tensor_name.c_str(), payload, lt.bytes, ti->qtype);
+                        } else {
+                            raw.resize(lt.bytes);
+                            gm.read_tensor_slice(shard_idx, *ti, 0, raw.data(), lt.bytes);
+                            // Handed-range loan: the block was never freed,
+                            // so restore is a plain re-upload into the
+                            // original pointer. No allocation, no OOM.
+                            GLIMMER_CUDA_CHECK(cudaMemcpy(lt.old_ptr, raw.data(), lt.bytes, cudaMemcpyHostToDevice));
+                            lt.mat->d_ptr = lt.old_ptr;
+                            restored = true;
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    size_t f1 = 0, t1 = 0;
+                    if (cudaMemGetInfo(&f1, &t1) == cudaSuccess) {
+                        std::fprintf(stderr, "[glimmer] idle loan: restore of %s failed: %s (free=%.1f MiB, need %zu)\n",
+                                     lt.tensor_name.c_str(), e.what(),
+                                     static_cast<double>(f1) / (1024.0 * 1024.0), lt.bytes);
+                    } else {
+                        std::fprintf(stderr, "[glimmer] idle loan: restore of %s failed: %s\n",
+                                     lt.tensor_name.c_str(), e.what());
+                    }
+                } catch (...) {
+                    std::fprintf(stderr, "[glimmer] idle loan: restore of %s failed (unknown error)\n",
+                                 lt.tensor_name.c_str());
                 }
-                const size_t payload = tensor_payload_bytes(ti->qtype, ti->dims);
-                if (payload != lt.bytes) {
-                    std::fprintf(stderr, "[glimmer] idle loan: %s payload %zu != recorded %zu (qtype %d)\n",
-                                 lt.tensor_name.c_str(), payload, lt.bytes, ti->qtype);
-                    ok = false;
-                    continue;
-                }
-                raw.resize(lt.bytes);
-                gm.read_tensor_slice(shard_idx, *ti, 0, raw.data(), lt.bytes);
-                void* p = model.gpu_alloc_upload(0, raw.data(), lt.bytes);
-                if (!p) {
-                    std::fprintf(stderr, "[glimmer] idle loan: upload failed for %s\n", lt.tensor_name.c_str());
-                    ok = false;
-                    continue;
-                }
-                lt.mat->d_ptr = p;
-                // Re-point any alias that referenced the freed pointer
-                // (output_weight_draft aliases output_weight).
-                if (lt.mat == &model.output_weight && model.output_weight_draft.d_ptr == lt.old_ptr) {
-                    model.output_weight_draft.d_ptr = p;
-                }
+                if (!restored) { ok = false; pending.push_back(lt); }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "[glimmer] idle loan: restore exception: %s\n", e.what());
             ok = false;
+            pending = loaned_;  // nothing was attempted past the open failure
         } catch (...) {
             ok = false;
+            pending = loaned_;
         }
-        loaned_.clear();
-        loan_active_ = false;
+        loaned_ = std::move(pending);
         if (ok) {
+            loan_active_ = false;
             destroy_captured_graphs();
             update_rdna2_rocblas_min_t();
             rt_info.vram_bytes[0] = model.vram_bytes[0] + ws[0].alloc_bytes;
             std::fprintf(stderr, "[glimmer] idle loan: restored\n");
-        } else if (err) {
-            *err = "idle loan restore failed; engine weights may be incomplete";
+        } else {
+            // Keep loan_active_ set: the next IDLE_PAUSE retries the
+            // pending tensors instead of serving on NULL pointers.
+            std::fprintf(stderr, "[glimmer] idle loan: restore incomplete (%zu tensor(s) still evicted)\n",
+                         loaned_.size());
+            if (err) *err = "idle loan restore failed; engine weights may be incomplete";
         }
         return ok;
     }
@@ -2831,6 +2933,9 @@ struct GlimmerEngine::Impl {
 
     void project_inner(DeviceWorkspace& w, const GpuMatrix& mat, const float* x_f32, float* y_f32,
                        int T, bool reuse_q8_1 = false, bool is_batched_decode = false) {
+        if (!mat.d_ptr) {
+            throw std::runtime_error("project_inner: matrix not resident (idle loan restore incomplete?)");
+        }
         if (!reuse_q8_1) {
             w.q8_1_valid = false;
             w.x_f16_fmt = ActBufFormat::Invalid;
@@ -2973,9 +3078,12 @@ struct GlimmerEngine::Impl {
             const int tile_n = std::min(max_tile_rows, N - row0);
             auto* panel = reinterpret_cast<__half*>(
                 w.tile_deq_buf + static_cast<size_t>(ti & 1) * w.tile_deq_panel_bytes);
+            if (pf_profile && T >= 96) pf_seg(5, true, w.stream);
             if (!glimmer_dequant_tile_fp16(qt, mat.d_ptr, panel, row0, tile_n, K, w.stream)) {
                 throw std::runtime_error("glimmer_dequant_tile_fp16 failed for qtype=" + std::to_string(qt));
             }
+            if (pf_profile && T >= 96) pf_seg(5, false, w.stream);
+            if (pf_profile && T >= 96) pf_seg(6, true, w.stream);
 #if defined(STRATA_GLIMMER_RDNA2_ROCBLAS) && STRATA_GLIMMER_RDNA2_ROCBLAS
             if (use_rb_hsh) {
                 const float beta = 0.0f;
@@ -3009,6 +3117,7 @@ struct GlimmerEngine::Impl {
             if (!hip_wmma::gemm_f16(w.x_f16, panel, y_f32 + row0, T, tile_n, K, N, alpha, w.stream, false)) {
                 throw CudaError("hip_wmma::gemm_f16 tiled prefill failed qtype=" + std::to_string(qt));
             }
+            if (pf_profile && T >= 96) pf_seg(6, false, w.stream);
         }
     }
 
@@ -3104,6 +3213,7 @@ struct GlimmerEngine::Impl {
         }
 
         const bool reuse_ffn_q8 = w.q8_1_valid;
+        if (pf_profile && T >= 96) pf_seg(7, true, w.stream);
         static const bool fuse_q8_epi_ffn =
             (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
              std::atoi(std::getenv("GLIMMER_FUSE_Q8_EPI")) != 0);
@@ -3123,8 +3233,11 @@ struct GlimmerEngine::Impl {
             kernels::k_swiglu_inplace<<<(((T * ff_dim + 3) >> 2) + 255) / 256, 256, 0, w.stream>>>(
                 w.ffn_g, w.ffn_u, T * ff_dim);
         }
+        if (pf_profile && T >= 96) pf_seg(7, false, w.stream);
         prof_op_cat = 4;
+        if (pf_profile && T >= 96) pf_seg(8, true, w.stream);
         project(w, lw.wffn_down, w.ffn_act, w.branch, T, reuse_dn, is_batched_decode);
+        if (pf_profile && T >= 96) pf_seg(8, false, w.stream);
         prof_op_cat = -1;
     }
 
@@ -3337,6 +3450,11 @@ struct GlimmerEngine::Impl {
         float* s = w.branch;
         float* kt = reinterpret_cast<float*>(w.tile_deq_buf);
         float* vt = kt + static_cast<size_t>(tile) * static_cast<size_t>(D);
+        const bool use_f16 = gemm_attn_fp16 && w.gemm_attn_qp16 != nullptr;
+        __half* qp16 = w.gemm_attn_qp16;
+        __half* kt16 = reinterpret_cast<__half*>(w.tile_deq_buf);
+        __half* vt16 = kt16 + static_cast<size_t>(tile) * static_cast<size_t>(D);
+        __half* s16 = reinterpret_cast<__half*>(w.branch);
 
         const int pos0 = solo_pos0;
         const int k_end_all = pos0 + T;
@@ -3350,8 +3468,13 @@ struct GlimmerEngine::Impl {
             dbg_t0 = std::chrono::steady_clock::now();
         }
         for (int kvh = 0; kvh < cfg.n_kv; ++kvh) {
-            kernels::k_gemm_attn_pack_q<<<n_pack, 256, 0, w.stream>>>(
-                w.q, qp, o, m, lsum, R, cfg.n_head, group, kvh, D, attn_scale);
+            if (use_f16) {
+                kernels::k_gemm_attn_pack_q_f16<<<n_pack, 256, 0, w.stream>>>(
+                    w.q, qp16, o, m, lsum, R, cfg.n_head, group, kvh, D, attn_scale);
+            } else {
+                kernels::k_gemm_attn_pack_q<<<n_pack, 256, 0, w.stream>>>(
+                    w.q, qp, o, m, lsum, R, cfg.n_head, group, kvh, D, attn_scale);
+            }
             for (int key0 = k_beg_all; key0 < k_end_all; key0 += tile) {
                 const int n_keys = std::min(tile, k_end_all - key0);
                 // Rows that can see at least one key of this tile (causal lower bound, window upper bound).
@@ -3362,26 +3485,86 @@ struct GlimmerEngine::Impl {
                 const int n_cols = (row_hi - row_lo) * group;
                 const unsigned n_deq = static_cast<unsigned>(
                     (static_cast<size_t>(n_keys) * static_cast<size_t>(D / 4) + 255u) / 256u);
-                if (lkv == KvMode::Q8_0) {
+                if (use_f16) {
+                    if (lkv == KvMode::Q8_0) {
+                        kernels::k_gemm_attn_deq_q8_f16<<<n_deq, 256, 0, w.stream>>>(
+                            w.cache_k8[l], w.cache_v8[l], kt16, vt16, key0, n_keys, n_keys, kvh, cfg.n_kv, D, kv_cap);
+                    } else {
+                        kernels::k_gemm_attn_deq_f16_f16<<<n_deq, 256, 0, w.stream>>>(
+                            w.cache_k[l], w.cache_v[l], kt16, vt16, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
+                    }
+                } else if (lkv == KvMode::Q8_0) {
                     kernels::k_gemm_attn_deq_q8<<<n_deq, 256, 0, w.stream>>>(
                         w.cache_k8[l], w.cache_v8[l], kt, vt, key0, n_keys, n_keys, kvh, cfg.n_kv, D, kv_cap);
                 } else {
                     kernels::k_gemm_attn_deq_f16<<<n_deq, 256, 0, w.stream>>>(
                         w.cache_k[l], w.cache_v[l], kt, vt, key0, n_keys, kvh, cfg.n_kv, D, kv_cap);
                 }
-                rocblas_status st = rocblas_sgemm(
-                    w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
-                    n_keys, n_cols, D, &one, kt, D, qp + static_cast<size_t>(col0) * D, D, &zero, s, n_keys);
+                if (use_f16) {
+                    const float alpha = 1.0f, beta0 = 0.0f, beta1 = 1.0f;
+                    rocblas_gemm_algo scores_algo = rocblas_gemm_algo_standard;
+                    int32_t scores_sol = 0;
+                    if (const auto* tuned_row = w.rb_attn_tuning_f16.closest(n_keys, D, n_cols);
+                        tuned_row && tuned_row->tuned) {
+                        scores_algo = rocblas_gemm_algo_solution_index;
+                        scores_sol = tuned_row->solution;
+                    }
+                    rocblas_status st = rocblas_gemm_ex(
+                        w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
+                        n_keys, n_cols, D, &alpha, kt16, rocblas_datatype_f16_r, D,
+                        qp16 + static_cast<size_t>(col0) * D, rocblas_datatype_f16_r, D,
+                        &beta0, s16, rocblas_datatype_f16_r, n_keys,
+                        s16, rocblas_datatype_f16_r, n_keys, rocblas_datatype_f32_r,
+                        scores_algo, scores_sol, 0);
+                    if (st != rocblas_status_success) {
+                        throw CudaError("rocblas_gemm_ex FP16 attention scores failed status=" + std::to_string(int(st)));
+                    }
+                    kernels::k_gemm_attn_softmax_f16<<<static_cast<unsigned>(n_cols), 256, 0, w.stream>>>(
+                        s16, o, m, lsum, pos0, col0, key0, n_keys, group, sw_win, D);
+                    st = rocblas_gemm_ex(
+                        w.rb_handle, rocblas_operation_none, rocblas_operation_none,
+                        D, n_cols, n_keys, &alpha, vt16, rocblas_datatype_f16_r, D,
+                        s16, rocblas_datatype_f16_r, n_keys,
+                        &beta1, o + static_cast<size_t>(col0) * D, rocblas_datatype_f32_r, D,
+                        o + static_cast<size_t>(col0) * D, rocblas_datatype_f32_r, D, rocblas_datatype_f32_r,
+                        rocblas_gemm_algo_standard, 0, 0);
+                    if (st != rocblas_status_success) {
+                        throw CudaError("rocblas_gemm_ex FP16 attention values failed status=" + std::to_string(int(st)));
+                    }
+                    continue;
+                }
+                rocblas_status st;
+                if (const auto* tuned_row = w.rb_attn_tuning.closest(n_keys, D, n_cols);
+                    tuned_row && tuned_row->tuned) {
+                    st = rocblas_gemm_ex(w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
+                                         n_keys, n_cols, D, &one, kt, rocblas_datatype_f32_r, D,
+                                         qp + static_cast<size_t>(col0) * D, rocblas_datatype_f32_r, D,
+                                         &zero, s, rocblas_datatype_f32_r, n_keys,
+                                         s, rocblas_datatype_f32_r, n_keys, rocblas_datatype_f32_r,
+                                         rocblas_gemm_algo_solution_index, tuned_row->solution, 0);
+                } else {
+                    st = rocblas_sgemm(w.rb_handle, rocblas_operation_transpose, rocblas_operation_none,
+                                       n_keys, n_cols, D, &one, kt, D, qp + static_cast<size_t>(col0) * D, D, &zero, s, n_keys);
+                }
                 if (st != rocblas_status_success) {
-                    throw CudaError("rocblas_sgemm attention scores failed status=" + std::to_string(int(st)));
+                    throw CudaError("rocblas attention scores failed status=" + std::to_string(int(st)));
                 }
                 kernels::k_gemm_attn_softmax<<<static_cast<unsigned>(n_cols), 256, 0, w.stream>>>(
                     s, o, m, lsum, pos0, col0, key0, n_keys, group, sw_win, D);
-                st = rocblas_sgemm(
-                    w.rb_handle, rocblas_operation_none, rocblas_operation_none,
-                    D, n_cols, n_keys, &one, vt, D, s, n_keys, &one, o + static_cast<size_t>(col0) * D, D);
+                if (const auto* tuned_row = w.rb_attn_tuning.closest(D, n_keys, n_cols);
+                    tuned_row && tuned_row->tuned) {
+                    st = rocblas_gemm_ex(w.rb_handle, rocblas_operation_none, rocblas_operation_none,
+                                         D, n_cols, n_keys, &one, vt, rocblas_datatype_f32_r, D,
+                                         s, rocblas_datatype_f32_r, n_keys,
+                                         &one, o + static_cast<size_t>(col0) * D, rocblas_datatype_f32_r, D,
+                                         o + static_cast<size_t>(col0) * D, rocblas_datatype_f32_r, D, rocblas_datatype_f32_r,
+                                         rocblas_gemm_algo_solution_index, tuned_row->solution, 0);
+                } else {
+                    st = rocblas_sgemm(w.rb_handle, rocblas_operation_none, rocblas_operation_none,
+                                       D, n_cols, n_keys, &one, vt, D, s, n_keys, &one, o + static_cast<size_t>(col0) * D, D);
+                }
                 if (st != rocblas_status_success) {
-                    throw CudaError("rocblas_sgemm attention values failed status=" + std::to_string(int(st)));
+                    throw CudaError("rocblas attention values failed status=" + std::to_string(int(st)));
                 }
             }
             kernels::k_gemm_attn_finish<<<n_pack, 256, 0, w.stream>>>(
@@ -3822,6 +4005,8 @@ struct GlimmerEngine::Impl {
     // ---- Solo Forward Pass ----
 
     void forward_target_body(int T, LogitMode logit_mode, bool capture_taps) {
+        const bool pf_on = pf_profile && T >= 96;
+        if (pf_on) pf_seg(4, true, ws[0].stream);
         const auto& cfg = model.cfg;
         const int H = cfg.n_embd;
         const int q_dim = cfg.n_head * cfg.head_dim;
@@ -3895,6 +4080,7 @@ struct GlimmerEngine::Impl {
                                       tap_idx < static_cast<int>(model.df_cfg.target_layers.size()) &&
                                       (l + 1) == model.df_cfg.target_layers[tap_idx];
             if (last_layer && !compute_logits && !is_tap_layer) {
+                if (pf_on) pf_seg(0, true, w.stream);
                 const bool reuse_in_q8 = w.q8_1_valid;
                 if (kv_stacked) {
                     project(w, lw.wkv, w.x_norm, w.k, T, reuse_in_q8);
@@ -3903,10 +4089,12 @@ struct GlimmerEngine::Impl {
                     project(w, lw.wv, w.x_norm, w.v, T, true);
                 }
                 write_solo_kv_only(w, l, lw, T, use_rope, kv_cap, lkv, lfmt, kv_stacked);
+                if (pf_on) pf_seg(0, false, w.stream);
                 break;
             }
 
             // Q, K+V (stacked Q8_0 or split), Gate projections.
+            if (pf_on) pf_seg(0, true, w.stream);
             prof_op_cat = 0;
             const bool reuse_in_q8 = w.q8_1_valid;
             if (false && allow_tc16(w) && T >= 4 && T <= 16) {
@@ -3955,9 +4143,12 @@ struct GlimmerEngine::Impl {
                 project(w, lw.wgate, w.x_norm, w.attn_gate, T, true);
             }
 
+            if (pf_on) pf_seg(0, false, w.stream);
             const bool time_attn = prof_ops_active && ev_op0 && w.dev == 0 && T == prof_op_t_filter;
             if (time_attn) cudaEventRecord(ev_op0.get(), w.stream);
+            if (pf_on) pf_seg(1, true, w.stream);
             run_solo_attention(w, l, lw, T, use_rope, sw_win, kv_cap, lkv, lfmt, kv_stacked, attn_scale);
+            if (pf_on) pf_seg(1, false, w.stream);
 
             static const bool fuse_q8_epi =
                 (std::getenv("GLIMMER_FUSE_Q8_EPI") == nullptr ||
@@ -3983,9 +4174,12 @@ struct GlimmerEngine::Impl {
                 op_stats[1].calls += 1;
             }
 
+            if (pf_on) pf_seg(2, true, w.stream);
             prof_op_cat = 2;
             project(w, lw.wo, w.attn_out, w.branch, T, reuse_wo);
+            if (pf_on) pf_seg(2, false, w.stream);
 
+            if (pf_on) pf_seg(3, true, w.stream);
             // Post-attention norm (post_norm_eps = 1e-8f) + FFN pre-norm (rms_eps = 1e-5f) + fused Q8_1!
             const bool ffn_in_q8 = !lw.host_ffn.active() && will_use_q8_1_proj(w, lw.wffn_gate, T, false);
             if (ffn_in_q8) {
@@ -4011,6 +4205,7 @@ struct GlimmerEngine::Impl {
                 last_layer ? next_lm_wants_q8_1(w, T, logit_mode, false)
                            : (!cross && will_use_q8_1_proj(w, model.layers[l + 1].wq, T, false));
             run_ffn_and_post_norm(w, l, lw, T, next_w, /*is_batched_decode=*/false, emit_next_q8);
+            if (pf_on) pf_seg(3, false, w.stream);
 
             if (is_tap_layer) {
                 auto& tw = ws[model.draft_device];
@@ -4068,6 +4263,7 @@ struct GlimmerEngine::Impl {
             }
         }
 
+        if (pf_on) pf_seg(4, false, ws[0].stream);
         if (compute_logits) {
             const int td = model.num_gpus - 1;
             GLIMMER_CUDA_CHECK(cudaSetDevice(td));
@@ -6194,6 +6390,7 @@ std::vector<int32_t> GlimmerEngine::generate(
 #endif
     }
     impl_->report_gemm_attn_debug();
+    impl_->report_pf_profile();
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
     // One token before the prompt's end: a follow-up, and the same prompt sent again, both resume here.
     if (pos0_override < 0) impl_->save_swa_ckpt(n_prompt - 1);
@@ -6677,8 +6874,10 @@ bool GlimmerEngine::run_batch_benchmark(const std::vector<std::vector<int32_t>>&
                                            out_prefill_s, out_decode_s, out_agg_tok_s, out_p95_step_ms);
 }
 
-bool GlimmerEngine::evict_weights_for_loan(size_t need_bytes, size_t* freed_out, std::string* err) {
-    return impl_->evict_weights_for_loan(need_bytes, freed_out, err);
+bool GlimmerEngine::evict_weights_for_loan(size_t need_bytes, size_t* freed_out,
+                                           std::vector<std::pair<uint64_t, uint64_t>>* ranges_out,
+                                           std::string* err) {
+    return impl_->evict_weights_for_loan(need_bytes, freed_out, ranges_out, err);
 }
 
 bool GlimmerEngine::restore_idle_loan(std::string* err) {
